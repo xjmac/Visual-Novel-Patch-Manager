@@ -4,6 +4,7 @@ Main application window shell and service lifecycle coordinator for VNPM.
 
 import logging
 import queue
+import sys
 import threading
 from pathlib import Path
 from tkinter import messagebox
@@ -104,6 +105,7 @@ class VNPatchManagerApp(
         # Initialize Core Systems
         self.config_manager = ConfigManager()
         self.service = VNPMService(config_manager=self.config_manager)
+        self._mutation_in_flight = False
         self.steam_scanner = SteamScanner()
         self.repo = PatchRepository(self.config_manager)
         self.cover_manager = CoverArtManager()
@@ -653,8 +655,65 @@ class VNPatchManagerApp(
         """Mirror an engine log line onto the footer from a worker thread."""
         self.run_on_main_thread(lambda m=message: self.lbl_status.configure(text=m))
 
+    def _stdout_is_tty(self) -> bool:
+        stdout = sys.stdout
+        isatty = getattr(stdout, "isatty", None)
+        if not callable(isatty):
+            return False
+        try:
+            return bool(isatty())
+        except Exception:
+            return False
+
+    def _mutation_detail(self, result: dict, fallback: str) -> str:
+        error = result.get("error")
+        if error:
+            return str(error)
+        logs = result.get("logs") or []
+        if logs and str(logs[-1]).strip():
+            return str(logs[-1]).strip()
+        return fallback
+
+    def _mutation_failure_text(self, title: str, detail: str) -> str:
+        """Footer line for a failed apply, rollback, or Steam restore."""
+        cleaned = " ".join((detail or "").split())
+        if cleaned and cleaned.casefold() != title.casefold():
+            body = f"{title}: {cleaned}"
+        else:
+            body = title
+        if self._stdout_is_tty():
+            return f"{body}. Check the terminal."
+        return f"{body}. See ~/.local/share/vnpm/vnpm.log."
+
+    def _show_mutation_failure(self, title: str, detail: str) -> None:
+        self._stop_progress()
+        self.lbl_status.configure(
+            text=self._mutation_failure_text(title, detail),
+            text_color=COLOR_STATUS_RED,
+        )
+
+    def _start_mutation(self, task) -> None:
+        """Run one install mutation. A second click while it runs is ignored."""
+        if self._mutation_in_flight:
+            return
+        self._mutation_in_flight = True
+
+        def _run() -> None:
+            try:
+                task()
+            finally:
+                self._mutation_in_flight = False
+
+        try:
+            threading.Thread(target=_run, daemon=True).start()
+        except Exception:
+            self._mutation_in_flight = False
+            raise
+
     def run_patch(self, game_data, patch_data):
         """Executes patch installation on a background worker thread."""
+        if self._mutation_in_flight:
+            return
         if not game_data.get("is_installed", True) or not game_data.get("path") or not Path(game_data["path"]).exists():
             messagebox.showwarning(
                 "Game Not Installed",
@@ -678,19 +737,19 @@ class VNPatchManagerApp(
                     log_callback=self._status_log,
                 )
                 if not result.get("success"):
-                    raise RuntimeError(result.get("error") or "Patch failed")
+                    raise RuntimeError(self._mutation_detail(result, "Patch failed"))
                 self.run_on_main_thread(lambda: self.after(2000, self.refresh_data))
-            except Exception:
+            except Exception as exc:
                 logger.error("Patch task failed", exc_info=True)
-                self.run_on_main_thread(self._stop_progress)
-                self.run_on_main_thread(
-                    lambda: self.lbl_status.configure(text="Patch Failed! Check terminal.", text_color=COLOR_STATUS_RED)
-                )
+                detail = str(exc)
+                self.run_on_main_thread(lambda message=detail: self._show_mutation_failure("Patch Failed", message))
 
-        threading.Thread(target=_patch_task, daemon=True).start()
+        self._start_mutation(_patch_task)
 
     def run_rollback(self, game_data):
         """Restores a game from local backup on a background worker thread."""
+        if self._mutation_in_flight:
+            return
         if not game_data.get("is_installed", True) or not game_data.get("path") or not Path(game_data["path"]).exists():
             messagebox.showwarning("Game Not Installed", f"'{game_data['name']}' is not installed.")
             return
@@ -709,19 +768,21 @@ class VNPatchManagerApp(
                     log_callback=self._status_log,
                 )
                 if not result.get("success"):
-                    raise RuntimeError(result.get("error") or "Rollback failed")
+                    raise RuntimeError(self._mutation_detail(result, "Rollback failed"))
                 self.run_on_main_thread(lambda: self.after(2000, self.refresh_data))
-            except Exception as e:
-                logger.error(f"ROLLBACK ERROR: {e}", exc_info=True)
-                self.run_on_main_thread(self._stop_progress)
+            except Exception as exc:
+                logger.error(f"ROLLBACK ERROR: {exc}", exc_info=True)
+                detail = str(exc)
                 self.run_on_main_thread(
-                    lambda: self.lbl_status.configure(text="Rollback Failed! Check terminal.", text_color=COLOR_STATUS_RED)
+                    lambda message=detail: self._show_mutation_failure("Rollback Failed", message)
                 )
 
-        threading.Thread(target=_rollback_task, daemon=True).start()
+        self._start_mutation(_rollback_task)
 
     def run_steam_restore(self, game_data, patch_data=None, app_id=None):
         """Restores original vanilla game files via Steam depot redownload."""
+        if self._mutation_in_flight:
+            return
         if not game_data.get("is_installed", True) or not game_data.get("path") or not Path(game_data["path"]).exists():
             messagebox.showwarning("Game Not Installed", f"'{game_data.get('name', 'Game')}' is not installed.")
             return
@@ -751,18 +812,16 @@ class VNPatchManagerApp(
                     log_callback=self._status_log,
                 )
                 if not result.get("success"):
-                    raise RuntimeError(result.get("error") or "Steam restore failed")
+                    raise RuntimeError(self._mutation_detail(result, "Steam restore failed"))
                 self.run_on_main_thread(lambda: self.after(2000, self.refresh_data))
-            except Exception as e:
-                logger.error(f"STEAM RESTORE ERROR: {e}", exc_info=True)
-                self.run_on_main_thread(self._stop_progress)
+            except Exception as exc:
+                logger.error(f"STEAM RESTORE ERROR: {exc}", exc_info=True)
+                detail = str(exc)
                 self.run_on_main_thread(
-                    lambda: self.lbl_status.configure(
-                        text="Steam Restore Failed! Check terminal.", text_color=COLOR_STATUS_RED
-                    )
+                    lambda message=detail: self._show_mutation_failure("Steam Restore Failed", message)
                 )
 
-        threading.Thread(target=_steam_task, daemon=True).start()
+        self._start_mutation(_steam_task)
 
     def run_codec_fix(self, game_data: dict, app_id: Optional[str] = None):
         """Convenience alias for run_fix_video."""
@@ -771,6 +830,8 @@ class VNPatchManagerApp(
 
     def run_fix_video(self, app_id: str, game_data: dict):
         """Applies video codec / Media Foundation / Quartz fixes to the game's Proton prefix."""
+        if self._mutation_in_flight:
+            return
         self.lbl_status.configure(text=f"Applying video fixes for {game_data['name']} (App #{app_id})...", text_color="gray")
         self.progress_bar.configure(mode="indeterminate")
         self.progress_bar.start()
@@ -795,7 +856,7 @@ class VNPatchManagerApp(
                     )
                 )
 
-        threading.Thread(target=_fix_task, daemon=True).start()
+        self._start_mutation(_fix_task)
 
     def run_remove_non_steam(self, app_id: str, game_data: dict):
         """Confirms and removes a non-Steam visual novel shortcut from Steam and VNPM on background thread."""

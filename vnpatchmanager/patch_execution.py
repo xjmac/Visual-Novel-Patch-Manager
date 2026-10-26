@@ -601,189 +601,263 @@ class PatchExecutionEngine:
         return BackupManager.restore_backup(install_dir, log_callback)
 
     @staticmethod
+    def _spawn_steam_validate(app_id: str) -> bool:
+        """Start ``steam://validate/<app_id>``. Try ``xdg-open`` when ``steam`` is missing."""
+        try:
+            subprocess.Popen(["steam", f"steam://validate/{app_id}"])
+            return True
+        except OSError as exc:
+            logger.warning(f"Failed to launch steam command: {exc}")
+        try:
+            subprocess.Popen(["xdg-open", f"steam://validate/{app_id}"])
+            return True
+        except OSError as exc:
+            logger.error(f"Error launching Steam URL: {exc}")
+        return False
+
+    @staticmethod
+    def _purge_copied_game_files(dest_path: Path, source_root: Path) -> None:
+        """Unlink files the patch source placed under ``dest_path``. Leave every other file."""
+        source_root = Path(source_root)
+        if source_root.is_symlink() or not source_root.is_dir():
+            return
+        dest_path = Path(dest_path)
+        for root, dirs, files in os.walk(source_root, followlinks=False):
+            root_path = Path(root)
+            dirs[:] = [directory for directory in dirs if not (root_path / directory).is_symlink()]
+            for name in files:
+                rel = (root_path / name).relative_to(source_root)
+                if BackupManager.is_protected_save_path(rel):
+                    continue
+                target = dest_path / rel
+                try:
+                    target.relative_to(dest_path)
+                except ValueError:
+                    continue
+                if not (target.is_symlink() or (target.exists() and target.is_file())):
+                    continue
+                try:
+                    target.unlink()
+                except OSError as exc:
+                    logger.warning(f"Failed to unlink {target}: {exc}")
+
+    @staticmethod
+    def _purge_steam_stage(stage_root: Path, patch_data: Optional[PatchData]) -> None:
+        """Delete patch-added files on a staging clone. The live install is not modified."""
+        stage_root = Path(stage_root)
+        stage_resolved = stage_root.resolve()
+
+        tracking_file = stage_root / ".patch_applied.json"
+        if tracking_file.exists() or tracking_file.is_symlink():
+            try:
+                tracking_file.unlink()
+            except OSError as exc:
+                logger.warning(f"Failed to unlink tracking file: {exc}")
+
+        if BackupManager.has_clean_backup(stage_root):
+            _, manifest = BackupManager.get_latest_backup(stage_root)
+            if manifest and "files" in manifest:
+                orig_files = set(manifest["files"].keys())
+                for root, dirs, files in os.walk(stage_root, topdown=False):
+                    dirs[:] = [directory for directory in dirs if directory != BackupManager.BACKUP_DIR_NAME]
+                    root_path = Path(root)
+                    if BackupManager.BACKUP_DIR_NAME in root_path.parts:
+                        continue
+                    for file_name in files:
+                        full_p = root_path / file_name
+                        rel_p = str(full_p.relative_to(stage_root))
+                        if rel_p in orig_files or file_name == ".patch_applied.json":
+                            continue
+                        if BackupManager.is_protected_save_path(rel_p):
+                            continue
+                        try:
+                            full_p.unlink()
+                            logger.info(f"Purged extraneous patch file: {rel_p}")
+                        except OSError as exc:
+                            logger.warning(f"Failed to unlink {full_p}: {exc}")
+                    if root_path.resolve() != stage_resolved and not any(root_path.iterdir()):
+                        try:
+                            root_path.rmdir()
+                        except OSError:
+                            pass
+
+        raw_source = (patch_data or {}).get("patch_source_dir") or ""
+        patch_src_dir = Path(raw_source) if raw_source else None
+        for action in (patch_data or {}).get("actions", []):
+            atype = action.get("type")
+            if atype not in ("copy_file", "copy_directory", "extract_archive"):
+                continue
+            try:
+                dest_path = PatchExecutionEngine._resolve_action_destination(
+                    action.get("destination", ""), stage_root
+                )
+            except PatchSecurityError as exc:
+                logger.warning("Skipping patch cleanup outside the install: %s", exc)
+                continue
+            if atype == "copy_file":
+                if dest_path.is_symlink() or (dest_path.exists() and not dest_path.is_dir()):
+                    try:
+                        dest_path.unlink()
+                    except OSError as exc:
+                        logger.warning(f"Failed to unlink {dest_path}: {exc}")
+                continue
+            if atype == "copy_directory":
+                if dest_path == stage_resolved:
+                    continue
+                try:
+                    relative_dest = dest_path.relative_to(stage_resolved).as_posix()
+                except ValueError:
+                    logger.warning("Skipping patch cleanup outside the install: %s", dest_path)
+                    continue
+                if relative_dest == "game":
+                    source_name = action.get("source") or ""
+                    source_root = None
+                    if patch_src_dir is not None and patch_src_dir.exists() and not patch_src_dir.is_symlink():
+                        source_root = patch_src_dir if source_name in ("", ".") else patch_src_dir / source_name
+                    if source_root is not None:
+                        PatchExecutionEngine._purge_copied_game_files(dest_path, source_root)
+                    continue
+                if dest_path.exists():
+                    try:
+                        shutil.rmtree(dest_path, ignore_errors=True)
+                    except OSError as exc:
+                        logger.warning(f"Failed to remove directory {dest_path}: {exc}")
+                continue
+            source_arc = action.get("source", "")
+            arc_path = patch_src_dir / source_arc if patch_src_dir is not None and patch_src_dir.exists() else None
+            if arc_path is None or not arc_path.exists():
+                continue
+            try:
+                if not source_arc.lower().endswith((".zip", ".tar.gz", ".tgz")):
+                    continue
+                import tarfile
+                import zipfile
+                member_names = []
+                if zipfile.is_zipfile(arc_path):
+                    with zipfile.ZipFile(arc_path, "r") as zf:
+                        member_names = [Path(member).name for member in zf.namelist() if not member.endswith("/")]
+                elif tarfile.is_tarfile(arc_path):
+                    with tarfile.open(arc_path, "r:*") as tf:
+                        member_names = [Path(member.name).name for member in tf.getmembers() if member.isfile()]
+                for member_name in member_names:
+                    target_m = dest_path / member_name
+                    if target_m.exists() and target_m.is_file():
+                        try:
+                            target_m.unlink()
+                        except OSError as exc:
+                            logger.warning(f"Failed to unlink {target_m}: {exc}")
+            except Exception as exc:
+                logger.warning(f"Error inspecting archive for cleanup: {exc}")
+
+        # Steam depot validation never removes non-depot files dropped into the game folder.
+        sig_files = [
+            stage_root / "game" / "patch0x.rpa",
+            stage_root / "game" / "r18.rpa",
+            stage_root / "game" / "patch.rpa",
+            stage_root / "game" / "adult.rpa",
+            stage_root / "adult.xp3",
+            stage_root / "adultsonly.xp3",
+            stage_root / "adult2.xp3",
+            stage_root / "adult_patch.xp3",
+            stage_root / "patch.xp3",
+            stage_root / "patch1.noa",
+            stage_root / "patch.noa",
+            stage_root / "ReadMe-Install Instruction.txt",
+            stage_root / "HPatch.exe",
+            stage_root / "patch.exe",
+            stage_root / "r18_patch.exe",
+            stage_root / "hpatchz.exe",
+        ]
+        for pfs_pattern in ["*.pfs.04*", "*.pfs.05*", "root.pfs.01*"]:
+            for pfs_file in stage_root.glob(pfs_pattern):
+                if pfs_file.is_file():
+                    sig_files.append(pfs_file)
+        for sfile in sig_files:
+            if sfile.is_symlink() or (sfile.exists() and sfile.is_file()):
+                try:
+                    sfile.unlink()
+                    logger.info(f"Purged patch signature file: {sfile.name}")
+                except OSError as exc:
+                    logger.warning(f"Failed to unlink signature file {sfile}: {exc}")
+
+        backup_root = stage_root / BackupManager.BACKUP_DIR_NAME
+        try:
+            if backup_root.is_symlink():
+                backup_root.unlink()
+            elif backup_root.exists() and not BackupManager.has_clean_backup(stage_root):
+                shutil.rmtree(backup_root, ignore_errors=True)
+        except OSError as exc:
+            logger.warning(f"Failed to remove backup root: {exc}")
+
+    @staticmethod
     def restore_via_steam(
         game_data: GameData,
         patch_data: Optional[PatchData] = None,
         log_callback: Optional[Callable[[str], None]] = None,
     ) -> bool:
         """
-        Purges patch tracking and known patch files, then triggers Steam to verify
-        and re-download original unpatched files directly from Steam CDN.
+        Purge patch files on a sibling of the install, spawn Steam file validation,
+        and swap that sibling into place only after the Steam process has started.
         """
-        install_dir = Path(game_data['path'])
-        app_id = str(game_data.get('steam_app_id') or '')
+        install_dir = Path(game_data["path"])
+        app_id = str(game_data.get("steam_app_id") or "")
         if not app_id and patch_data:
-            app_id = str(patch_data.get('steam_app_id', ''))
+            app_id = str(patch_data.get("steam_app_id", ""))
 
-        if log_callback:
-            log_callback(f"Purging patch artifacts for {game_data['name']}...")
+        def emit(message: str) -> None:
+            if log_callback is not None:
+                log_callback(message)
 
-        # 1. Remove .patch_applied.json
-        tracking_file = install_dir / ".patch_applied.json"
-        if tracking_file.exists():
-            try:
-                tracking_file.unlink()
-            except OSError as e:
-                logger.warning(f"Failed to unlink tracking file: {e}")
-
-        # 2. Purge extraneous files using clean backup manifest if available
-        # When a clean original backup manifest is recorded, any file currently in install_dir
-        # that was not in the original manifest is an untracked patch addition.
-        if BackupManager.has_clean_backup(install_dir):
-            _, manifest = BackupManager.get_latest_backup(install_dir)
-            if manifest and "files" in manifest:
-                orig_files = set(manifest["files"].keys())
-                for root, dirs, files in os.walk(install_dir, topdown=False):
-                    dirs[:] = [d for d in dirs if d != BackupManager.BACKUP_DIR_NAME]
-                    root_path = Path(root)
-                    if BackupManager.BACKUP_DIR_NAME in root_path.parts:
-                        continue
-                    for file_name in files:
-                        full_p = root_path / file_name
-                        rel_p = str(full_p.relative_to(install_dir))
-                        if rel_p not in orig_files and file_name != ".patch_applied.json":
-                            if BackupManager.is_protected_save_path(rel_p):
-                                continue
-                            try:
-                                full_p.unlink()
-                                logger.info(f"Purged extraneous patch file: {rel_p}")
-                            except OSError as e:
-                                logger.warning(f"Failed to unlink {full_p}: {e}")
-                    # Remove empty directories (except install_dir and .backup)
-                    if root_path != install_dir and not any(root_path.iterdir()):
-                        try:
-                            root_path.rmdir()
-                        except OSError:
-                            pass
-
-        # 3. If actions in patch_data copied specific non-vanilla files, remove them
-        if patch_data:
-            actions = patch_data.get('actions', [])
-            patch_src_dir = Path(patch_data.get("patch_source_dir", ""))
-            for action in actions:
-                atype = action.get('type')
-                if atype not in ('copy_file', 'copy_directory', 'extract_archive'):
-                    continue
-                raw_dest = action.get('destination', '')
-                try:
-                    dest_path = PatchExecutionEngine._resolve_action_destination(raw_dest, install_dir)
-                except PatchSecurityError as exc:
-                    logger.warning("Skipping patch cleanup outside the install: %s", exc)
-                    continue
-                if atype == 'copy_file':
-                    if dest_path.exists() and not dest_path.is_dir():
-                        try:
-                            dest_path.unlink()
-                        except OSError as e:
-                            logger.warning(f"Failed to unlink {dest_path}: {e}")
-                elif atype == 'copy_directory':
-                    if dest_path.exists() and dest_path != install_dir.resolve():
-                        try:
-                            shutil.rmtree(dest_path, ignore_errors=True)
-                        except OSError as e:
-                            logger.warning(f"Failed to remove directory {dest_path}: {e}")
-                elif atype == 'extract_archive':
-                    source_arc = action.get('source', '')
-                    arc_path = patch_src_dir / source_arc if patch_src_dir.exists() else None
-                    if arc_path and arc_path.exists():
-                        try:
-                            if source_arc.lower().endswith((".zip", ".tar.gz", ".tgz")):
-                                import zipfile
-                                import tarfile
-                                member_names = []
-                                if zipfile.is_zipfile(arc_path):
-                                    with zipfile.ZipFile(arc_path, "r") as zf:
-                                        member_names = [Path(m).name for m in zf.namelist() if not m.endswith("/")]
-                                elif tarfile.is_tarfile(arc_path):
-                                    with tarfile.open(arc_path, "r:*") as tf:
-                                        member_names = [Path(m.name).name for m in tf.getmembers() if m.isfile()]
-                                for mname in member_names:
-                                    target_m = dest_path / mname
-                                    if target_m.exists() and target_m.is_file():
-                                        try:
-                                            target_m.unlink()
-                                        except OSError as e:
-                                            logger.warning(f"Failed to unlink {target_m}: {e}")
-                        except Exception as e:
-                            logger.warning(f"Error inspecting archive for cleanup: {e}")
-
-        # 4. Universal purge of known engine patch signature files & patcher executables
-        # Steam depot validation will NEVER remove non-depot files dropped into the game folder.
-        sig_files = [
-            # Ren'Py
-            install_dir / "game" / "patch0x.rpa",
-            install_dir / "game" / "r18.rpa",
-            install_dir / "game" / "patch.rpa",
-            install_dir / "game" / "adult.rpa",
-            # Kirikiri
-            install_dir / "adult.xp3",
-            install_dir / "adultsonly.xp3",
-            install_dir / "adult2.xp3",
-            install_dir / "adult_patch.xp3",
-            install_dir / "patch.xp3",
-            # CatSystem2
-            install_dir / "patch1.noa",
-            install_dir / "patch.noa",
-            # BGI
-            install_dir / "ReadMe-Install Instruction.txt",
-            # Common patch tools
-            install_dir / "HPatch.exe",
-            install_dir / "patch.exe",
-            install_dir / "r18_patch.exe",
-            install_dir / "hpatchz.exe",
-        ]
-        # Artemis PFS increments (*.pfs.04*, *.pfs.05*, root.pfs.01*)
-        for pfs_pattern in ["*.pfs.04*", "*.pfs.05*", "root.pfs.01*"]:
-            for pfs_file in install_dir.glob(pfs_pattern):
-                if pfs_file.is_file():
-                    sig_files.append(pfs_file)
-
-        for sfile in sig_files:
-            if sfile.exists() and sfile.is_file():
-                try:
-                    sfile.unlink()
-                    logger.info(f"Purged patch signature file: {sfile.name}")
-                except OSError as e:
-                    logger.warning(f"Failed to unlink signature file {sfile}: {e}")
-
-        # 5. Clean up dirty backups if any exists that are not clean
-        backup_root = install_dir / BackupManager.BACKUP_DIR_NAME
-        if backup_root.exists() and not BackupManager.has_clean_backup(install_dir):
-            try:
-                shutil.rmtree(backup_root, ignore_errors=True)
-            except OSError as e:
-                logger.warning(f"Failed to remove backup root: {e}")
-
-        # 4. Launch Steam verification
         if not app_id:
-            logger.warning(f"Cannot initiate Steam restore: Steam AppID could not be determined for {game_data.get('name')}.")
-            if log_callback:
-                log_callback(f"Failed to initiate Steam verification: AppID not found for {game_data.get('name')}.")
+            logger.warning(
+                "Cannot initiate Steam restore: Steam AppID could not be determined for %s.",
+                game_data.get("name"),
+            )
+            emit(f"Failed to initiate Steam verification: AppID not found for {game_data.get('name')}.")
             return False
 
-        if log_callback:
-            log_callback(f"Launching Steam verification (AppID {app_id})...")
-
-        steam_launched = False
-        try:
-            subprocess.Popen(["steam", f"steam://validate/{app_id}"])
-            steam_launched = True
-        except OSError as e:
-            logger.warning(f"Failed to launch steam command: {e}")
-            try:
-                subprocess.Popen(["xdg-open", f"steam://validate/{app_id}"])
-                steam_launched = True
-            except OSError as ex:
-                logger.error(f"Error launching Steam URL: {ex}")
-
-        if steam_launched:
-            if log_callback:
-                log_callback("Steam verification initiated! Steam will validate & restore original files.")
+        BackupManager.recover_interrupted_swap(install_dir)
+        if not install_dir.exists():
+            emit(f"Launching Steam verification (AppID {app_id})...")
+            if not PatchExecutionEngine._spawn_steam_validate(app_id):
+                emit(f"Please verify {game_data['name']} files in the Steam client properties.")
+                return False
+            emit("Steam verification initiated! Steam will validate & restore original files.")
             return True
-        else:
-            if log_callback:
-                log_callback(f"Please verify {game_data['name']} files in the Steam client properties.")
-            return False
+
+        stage = None
+        swapped = False
+        try:
+            emit(f"Purging patch artifacts for {game_data['name']}...")
+            live_baseline = PatchExecutionEngine._fingerprint_install(install_dir)
+            stage = BackupManager.make_staging_dir(install_dir)
+            BackupManager._clone_tree(install_dir, stage)
+            PatchExecutionEngine._purge_steam_stage(stage, patch_data)
+            if PatchExecutionEngine._fingerprint_install(install_dir) != live_baseline:
+                emit("Live install was modified during staging; aborting Steam restore.")
+                return False
+
+            emit(f"Launching Steam verification (AppID {app_id})...")
+            if not PatchExecutionEngine._spawn_steam_validate(app_id):
+                emit(f"Please verify {game_data['name']} files in the Steam client properties.")
+                return False
+            if PatchExecutionEngine._fingerprint_install(install_dir) != live_baseline:
+                logger.warning(
+                    "Steam validate started for %s but the install changed before commit.", app_id
+                )
+                emit(
+                    "Steam was started, but the install changed during staging. "
+                    "The local purge was not committed."
+                )
+                return False
+
+            BackupManager.commit_directory_swap(stage, install_dir)
+            swapped = True
+            emit("Steam verification initiated! Steam will validate & restore original files.")
+            return True
+        finally:
+            if stage is not None and not swapped and Path(stage).exists():
+                shutil.rmtree(stage, ignore_errors=True)
 
     @staticmethod
     def _fingerprint_install(install_dir: Path) -> Dict[str, tuple]:

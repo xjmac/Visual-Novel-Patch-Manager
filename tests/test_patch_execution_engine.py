@@ -2062,6 +2062,200 @@ def test_restore_via_steam_skips_destination_outside_install(tmp_path):
     assert not inside.exists()
 
 
+def _stage_siblings(directory: Path) -> list:
+    return [path.name for path in directory.iterdir() if ".vnpm-stage-" in path.name or path.name.endswith(".vnpm-old")]
+
+
+def test_restore_via_steam_popen_failure_leaves_the_install(tmp_path):
+    game_dir = tmp_path / "SyntheticVN"
+    game_dir.mkdir()
+    (game_dir / "game.exe").write_text("vanilla")
+    (game_dir / ".patch_applied.json").write_text('{"status": "success"}')
+    backup = game_dir / ".backup" / "backup_1"
+    backup.mkdir(parents=True)
+    (backup / "keep.txt").write_text("dirty")
+    game_data = {"name": "Synthetic VN", "path": game_dir, "steam_app_id": "900001"}
+
+    with patch("subprocess.Popen", side_effect=OSError("No launcher")):
+        assert PatchExecutionEngine.restore_via_steam(game_data, None, lambda m: None) is False
+
+    assert (game_dir / "game.exe").read_text() == "vanilla"
+    assert (game_dir / ".patch_applied.json").read_text() == '{"status": "success"}'
+    assert (backup / "keep.txt").read_text() == "dirty"
+    assert _stage_siblings(tmp_path) == []
+
+
+def test_restore_via_steam_missing_app_id_deletes_nothing(tmp_path):
+    game_dir = tmp_path / "SyntheticVN"
+    game_dir.mkdir()
+    (game_dir / "patch.rpa").write_bytes(b"patch")
+    (game_dir / ".patch_applied.json").write_text("{}")
+    backup = game_dir / ".backup"
+    backup.mkdir()
+    (backup / "keep.txt").write_text("dirty")
+    game_data = {"name": "Synthetic VN", "path": game_dir}
+
+    with patch("subprocess.Popen") as popen:
+        assert PatchExecutionEngine.restore_via_steam(game_data, None, lambda m: None) is False
+        popen.assert_not_called()
+
+    assert (game_dir / "patch.rpa").read_bytes() == b"patch"
+    assert (game_dir / ".patch_applied.json").read_text() == "{}"
+    assert (backup / "keep.txt").read_text() == "dirty"
+    assert _stage_siblings(tmp_path) == []
+
+
+def test_restore_via_steam_keeps_the_game_directory(tmp_path):
+    game_dir = tmp_path / "SyntheticVN"
+    game_tree = game_dir / "game"
+    game_tree.mkdir(parents=True)
+    (game_tree / "script.rpy").write_text("vanilla")
+    (game_tree / "extra.txt").write_text("added")
+    save = game_tree / "saves" / "1.save"
+    save.parent.mkdir()
+    save.write_text("played")
+    source = tmp_path / "Patch" / "unpacked"
+    source.mkdir(parents=True)
+    (source / "extra.txt").write_text("added")
+    (source / "saves").mkdir()
+    (source / "saves" / "1.save").write_text("from the patch")
+    game_data = {"name": "Synthetic VN", "path": game_dir, "steam_app_id": "900001"}
+    patch_data = {
+        "steam_app_id": "900001",
+        "patch_source_dir": str(source.parent),
+        "actions": [{
+            "type": "copy_directory",
+            "source": "unpacked",
+            "destination": "{game_dir}/game",
+        }],
+    }
+
+    with patch("subprocess.Popen") as popen:
+        assert PatchExecutionEngine.restore_via_steam(game_data, patch_data, lambda m: None) is True
+        popen.assert_called_once_with(["steam", "steam://validate/900001"])
+
+    assert game_tree.is_dir()
+    assert (game_tree / "script.rpy").read_text() == "vanilla"
+    assert (game_tree / "saves" / "1.save").read_text() == "played"
+    assert not (game_tree / "extra.txt").exists()
+
+    bare = tmp_path / "Bare"
+    bare_game = bare / "game"
+    bare_game.mkdir(parents=True)
+    (bare_game / "script.rpy").write_text("vanilla")
+    bare_data = {"name": "Synthetic VN", "path": bare, "steam_app_id": "900001"}
+    bare_patch = {
+        "actions": [{
+            "type": "copy_directory",
+            "source": "missing",
+            "destination": "{game_dir}/game",
+        }],
+    }
+    with patch("subprocess.Popen"):
+        assert PatchExecutionEngine.restore_via_steam(bare_data, bare_patch, lambda m: None) is True
+    assert bare_game.is_dir()
+    assert (bare_game / "script.rpy").read_text() == "vanilla"
+
+    root_game = tmp_path / "RootCopy"
+    root_game.mkdir()
+    (root_game / "game.exe").write_text("vanilla")
+    root_data = {"name": "Synthetic VN", "path": root_game, "steam_app_id": "900001"}
+    root_patch = {
+        "patch_source_dir": str(source.parent),
+        "actions": [{
+            "type": "copy_directory",
+            "source": "unpacked",
+            "destination": "{game_dir}/",
+        }],
+    }
+    with patch("subprocess.Popen"):
+        assert PatchExecutionEngine.restore_via_steam(root_data, root_patch, lambda m: None) is True
+    assert (root_game / "game.exe").read_text() == "vanilla"
+    assert root_game.is_dir()
+
+
+def test_restore_via_steam_aborts_when_the_live_tree_changes(tmp_path):
+    game_dir = tmp_path / "SyntheticVN"
+    game_dir.mkdir()
+    (game_dir / "patch.rpa").write_bytes(b"patch")
+    (game_dir / ".patch_applied.json").write_text("{}")
+    game_data = {"name": "Synthetic VN", "path": game_dir, "steam_app_id": "900001"}
+    baseline = PatchExecutionEngine._fingerprint_install(game_dir)
+    calls = {"n": 0}
+
+    def changing(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return baseline
+        return {**baseline, "touched.txt": (0, 0, 1, 1)}
+
+    with patch.object(PatchExecutionEngine, "_fingerprint_install", side_effect=changing), \
+         patch("subprocess.Popen") as popen:
+        assert PatchExecutionEngine.restore_via_steam(game_data, None, lambda m: None) is False
+        popen.assert_not_called()
+
+    assert (game_dir / "patch.rpa").read_bytes() == b"patch"
+    assert (game_dir / ".patch_applied.json").read_text() == "{}"
+    assert _stage_siblings(tmp_path) == []
+
+
+def test_restore_via_steam_does_not_commit_when_the_tree_changes_after_launch(tmp_path):
+    game_dir = tmp_path / "SyntheticVN"
+    game_dir.mkdir()
+    (game_dir / "patch.rpa").write_bytes(b"patch")
+    game_data = {"name": "Synthetic VN", "path": game_dir, "steam_app_id": "900001"}
+    baseline = PatchExecutionEngine._fingerprint_install(game_dir)
+    calls = {"n": 0}
+    logs = []
+
+    def changing(path):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return baseline
+        return {**baseline, "touched.txt": (0, 0, 1, 1)}
+
+    with patch.object(PatchExecutionEngine, "_fingerprint_install", side_effect=changing), \
+         patch("subprocess.Popen") as popen:
+        assert PatchExecutionEngine.restore_via_steam(game_data, None, logs.append) is False
+        popen.assert_called_once_with(["steam", "steam://validate/900001"])
+
+    assert (game_dir / "patch.rpa").read_bytes() == b"patch"
+    assert any("not committed" in line for line in logs)
+    assert not any("Steam verification initiated" in line for line in logs)
+    assert _stage_siblings(tmp_path) == []
+
+
+def test_restore_via_steam_unlinks_a_backup_symlink_without_following_it(tmp_path):
+    game_dir = tmp_path / "SyntheticVN"
+    game_dir.mkdir()
+    (game_dir / "adult.xp3").write_bytes(b"patch")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    (game_dir / ".backup").symlink_to(outside)
+    game_data = {"name": "Synthetic VN", "path": game_dir, "steam_app_id": "900001"}
+
+    with patch("subprocess.Popen"):
+        assert PatchExecutionEngine.restore_via_steam(game_data, None, lambda m: None) is True
+
+    assert (outside / "keep.txt").read_text() == "keep"
+    assert not (game_dir / ".backup").exists()
+    assert not (game_dir / ".backup").is_symlink()
+    assert not (game_dir / "adult.xp3").exists()
+
+
+def test_restore_via_steam_missing_install_launches_without_a_stage(tmp_path):
+    missing = tmp_path / "missing"
+    game_data = {"name": "Synthetic VN", "path": missing, "steam_app_id": "900001"}
+
+    with patch("subprocess.Popen") as popen:
+        assert PatchExecutionEngine.restore_via_steam(game_data, None, lambda m: None) is True
+        popen.assert_called_once_with(["steam", "steam://validate/900001"])
+
+    assert not missing.exists()
+    assert _stage_siblings(tmp_path) == []
+
+
 def test_tool_bin_dir_uses_the_launcher_directory(monkeypatch):
     from vnpatchmanager.patch_execution import tool_bin_dir
 

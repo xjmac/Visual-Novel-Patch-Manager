@@ -48,6 +48,28 @@ def test_github_source_is_saved_and_checked_before_extract():
     assert check < extract
 
 
+def test_launcher_rotates_a_log_past_one_mebibyte(tmp_path):
+    log = tmp_path / "vnpm.log"
+    script = tmp_path / "run.sh"
+    script.write_text(
+        _between(INSTALL, "# --- rotate_vnpm_log ---", "# --- end rotate_vnpm_log ---")
+        + f'\nrotate_vnpm_log "{log}"\n',
+        encoding="utf-8",
+    )
+
+    log.write_bytes(b"x" * 1048576)
+    kept = subprocess.run(["bash", str(script)], capture_output=True, text=True)
+    assert kept.returncode == 0
+    assert log.read_bytes() == b"x" * 1048576
+    assert not (tmp_path / "vnpm.log.1").exists()
+
+    log.write_bytes(b"y" * (1048576 + 1))
+    rotated = subprocess.run(["bash", str(script)], capture_output=True, text=True)
+    assert rotated.returncode == 0
+    assert not log.exists()
+    assert (tmp_path / "vnpm.log.1").read_bytes() == b"y" * (1048576 + 1)
+
+
 def test_fetch_checked_rejects_a_bad_digest(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

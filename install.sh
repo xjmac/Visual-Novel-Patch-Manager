@@ -256,9 +256,23 @@ if [ ! -x "${VENV_PYTHON}" ] || ! "${VENV_PYTHON}" -c "import customtkinter, vdf
     VENV_PYTHON="${SCRIPT_DIR}/venv/bin/python3"
 fi
 
+# --- rotate_vnpm_log ---
+# A desktop launch has no terminal. Keep one previous log once it passes 1 MiB.
+rotate_vnpm_log() {
+    local log="$1"
+    if [ -f "${log}" ]; then
+        local size
+        size="$(stat -c%s "${log}")"
+        if [ "${size}" -gt 1048576 ]; then
+            mv -f "${log}" "${log}.1"
+        fi
+    fi
+}
+# --- end rotate_vnpm_log ---
 if [ -t 1 ]; then
     exec "${VENV_PYTHON}" -m vnpatchmanager "$@"
 else
+    rotate_vnpm_log "${SCRIPT_DIR}/vnpm.log"
     exec "${VENV_PYTHON}" -m vnpatchmanager "$@" >> "${SCRIPT_DIR}/vnpm.log" 2>&1
 fi
 EOF

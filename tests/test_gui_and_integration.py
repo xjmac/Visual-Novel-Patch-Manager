@@ -1,3 +1,4 @@
+import threading
 import time
 import pytest
 from unittest.mock import patch, MagicMock
@@ -555,7 +556,64 @@ def test_run_patch_failure(app_instance, mock_steam_structure, mock_patch_repo):
          patch.object(PatchExecutionEngine, "apply_patch", side_effect=Exception("Failed patch")):
         app_instance.run_patch(game_data, patch_data)
         app_instance.update()
-        assert "Patch Failed" in app_instance.lbl_status.cget("text")
+        status = app_instance.lbl_status.cget("text")
+        assert "Patch Failed" in status
+        assert "Failed patch" in status
+        assert "See ~/.local/share/vnpm/vnpm.log." in status
+
+
+def test_run_patch_failure_on_a_tty_points_at_the_terminal(app_instance, mock_steam_structure, mock_patch_repo):
+    game_data = {
+        "name": "Synthetic VN Alpha",
+        "path": mock_steam_structure["game1"]["path"],
+        "library_path": mock_steam_structure["game1"]["library_path"],
+    }
+    patch_data = mock_patch_repo["patch1_manifest"]
+    fake_out = MagicMock()
+    fake_out.isatty.return_value = True
+
+    def sync_thread(target, daemon=None):
+        target()
+        return MagicMock()
+
+    with patch("threading.Thread", side_effect=sync_thread), \
+         patch.object(PatchExecutionEngine, "apply_patch", side_effect=Exception("Failed patch")), \
+         patch("vnpatchmanager.gui.app_window.sys.stdout", fake_out):
+        app_instance.run_patch(game_data, patch_data)
+        app_instance.update()
+        status = app_instance.lbl_status.cget("text")
+        assert "Failed patch" in status
+        assert "Check the terminal." in status
+        assert "vnpm.log" not in status
+
+
+def test_second_apply_does_not_start_another_call(app_instance, mock_steam_structure, mock_patch_repo):
+    game_data = {
+        "name": "Synthetic VN Alpha",
+        "path": mock_steam_structure["game1"]["path"],
+        "is_installed": True,
+    }
+    patch_data = mock_patch_repo["patch1_manifest"]
+    started = threading.Event()
+    release = threading.Event()
+
+    def hang(*args, **kwargs):
+        started.set()
+        release.wait(5)
+        return {"success": True, "logs": []}
+
+    with patch.object(app_instance, "refresh_data"), \
+         patch.object(app_instance.service, "apply_patch", side_effect=hang) as mock_apply:
+        app_instance.run_patch(game_data, patch_data)
+        assert started.wait(2)
+        app_instance.run_patch(game_data, patch_data)
+        assert mock_apply.call_count == 1
+        release.set()
+        deadline = time.time() + 2
+        while app_instance._mutation_in_flight and time.time() < deadline:
+            time.sleep(0.01)
+        assert app_instance._mutation_in_flight is False
+        assert mock_apply.call_count == 1
 
 
 def test_run_rollback_success(app_instance, mock_steam_structure):
@@ -590,7 +648,10 @@ def test_run_rollback_failure(app_instance, mock_steam_structure):
          patch.object(PatchExecutionEngine, "rollback_patch", side_effect=Exception("Rollback error")):
         app_instance.run_rollback(game_data)
         app_instance.update()
-        assert "Rollback Failed" in app_instance.lbl_status.cget("text")
+        status = app_instance.lbl_status.cget("text")
+        assert "Rollback Failed" in status
+        assert "Rollback error" in status
+        assert "See ~/.local/share/vnpm/vnpm.log." in status
 
 
 def test_run_steam_restore_success(app_instance, mock_steam_structure):
@@ -627,7 +688,10 @@ def test_run_steam_restore_failure(app_instance, mock_steam_structure):
          patch.object(PatchExecutionEngine, "restore_via_steam", side_effect=Exception("Steam error")):
         app_instance.run_steam_restore(game_data, None)
         app_instance.update()
-        assert "Steam Restore Failed" in app_instance.lbl_status.cget("text")
+        status = app_instance.lbl_status.cget("text")
+        assert "Steam Restore Failed" in status
+        assert "Steam error" in status
+        assert "See ~/.local/share/vnpm/vnpm.log." in status
 
 
 def test_run_steam_restore_single_argument_and_codec_fix(app_instance, mock_steam_structure):
@@ -982,7 +1046,10 @@ def test_gui_run_patch_uninstalled_and_execution_flows(app_instance, mock_steam_
         app_instance.run_patch(installed_game, patch_data)
         time.sleep(0.1)
         app_instance.update()
-        assert "Patch Failed" in app_instance.lbl_status.cget("text")
+        status = app_instance.lbl_status.cget("text")
+        assert "Patch Failed" in status
+        assert "Disk full" in status
+        assert "See ~/.local/share/vnpm/vnpm.log." in status
 
 
 def test_gui_run_rollback_uninstalled_and_execution_flows(app_instance, mock_steam_structure):
@@ -1011,7 +1078,10 @@ def test_gui_run_rollback_uninstalled_and_execution_flows(app_instance, mock_ste
         app_instance.run_rollback(installed_game)
         time.sleep(0.1)
         app_instance.update()
-        assert "Rollback Failed" in app_instance.lbl_status.cget("text")
+        status = app_instance.lbl_status.cget("text")
+        assert "Rollback Failed" in status
+        assert "Rollback error" in status
+        assert "See ~/.local/share/vnpm/vnpm.log." in status
 
 
 def test_gui_run_steam_restore_uninstalled_and_execution_flows(app_instance, mock_steam_structure):
@@ -1040,7 +1110,10 @@ def test_gui_run_steam_restore_uninstalled_and_execution_flows(app_instance, moc
         app_instance.run_steam_restore(installed_game, {})
         time.sleep(0.1)
         app_instance.update()
-        assert "Steam Restore Failed" in app_instance.lbl_status.cget("text")
+        status = app_instance.lbl_status.cget("text")
+        assert "Steam Restore Failed" in status
+        assert "Steam API failed" in status
+        assert "See ~/.local/share/vnpm/vnpm.log." in status
 
 
 def test_gui_settings_tab_toggle_and_save(app_instance, tmp_path):

@@ -129,7 +129,10 @@ def test_gui_patch_failure_logging(temp_config_dir, mock_steam_structure, mock_p
 
         # Check logger.error was called with exc_info=True
         mock_log.assert_called_with("Patch task failed", exc_info=True)
-        assert "Patch Failed" in app.lbl_status.cget("text")
+        status = app.lbl_status.cget("text")
+        assert "Patch Failed" in status
+        assert "Disk I/O error" in status
+        assert "See ~/.local/share/vnpm/vnpm.log." in status
 
     app.destroy()
 
