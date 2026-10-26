@@ -437,3 +437,78 @@ def test_replace_stage_backup_drops_planted_manifest_without_a_live_backup(tmp_p
     assert manifest["timestamp"] != 4102444800
     assert manifest["files"]["story.txt"]["sha256"] == hashlib.sha256(b"ORIGINAL").hexdigest()
 
+
+def test_recover_interrupted_swap_drops_a_leftover_old_tree(tmp_path):
+    install = tmp_path / "Game"
+    install.mkdir()
+    (install / "live.txt").write_text("live")
+    old = install.parent / ".Game.vnpm-old"
+    old.mkdir()
+    (old / "stale.txt").write_text("stale")
+
+    BackupManager.recover_interrupted_swap(install)
+
+    assert (install / "live.txt").read_text() == "live"
+    assert not old.exists()
+
+
+def test_commit_directory_swap_requires_install_and_staging(tmp_path):
+    install = tmp_path / "Game"
+    staging = tmp_path / "stage"
+    staging.mkdir()
+    with pytest.raises(BackupError, match="Game directory does not exist"):
+        BackupManager.commit_directory_swap(staging, install)
+
+    install.mkdir()
+    with pytest.raises(BackupError, match="Staging directory does not exist"):
+        BackupManager.commit_directory_swap(tmp_path / "missing-stage", install)
+
+
+def test_commit_directory_swap_removes_an_old_tree_recover_could_not_delete(tmp_path):
+    """``recover`` swallows a failed delete. The swap still removes that sibling."""
+    import shutil
+
+    install = tmp_path / "Game"
+    install.mkdir()
+    (install / "live.txt").write_text("live")
+    old = install.parent / ".Game.vnpm-old"
+    old.mkdir()
+    (old / "stale.txt").write_text("stale")
+    staging = tmp_path / "stage"
+    staging.mkdir()
+    (staging / "next.txt").write_text("next")
+
+    real_rmtree = shutil.rmtree
+    skipped = {"done": False}
+
+    def leave_the_first_old_tree(path, *args, **kwargs):
+        if not skipped["done"] and Path(path) == old:
+            skipped["done"] = True
+            return None
+        return real_rmtree(path, *args, **kwargs)
+
+    with patch("vnpatchmanager.backup_manager.shutil.rmtree", side_effect=leave_the_first_old_tree):
+        BackupManager.commit_directory_swap(staging, install)
+
+    assert skipped["done"]
+    assert (install / "next.txt").read_text() == "next"
+    assert not (install / "live.txt").exists()
+    assert not old.exists()
+
+
+def test_replace_stage_backup_unlinks_a_planted_file(tmp_path):
+    install = tmp_path / "Game"
+    install.mkdir()
+    (install / "story.txt").write_bytes(b"ORIGINAL")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / ".backup").write_text("not a directory")
+
+    BackupManager.replace_stage_backup(stage, install, "900001", "Game")
+
+    planted = stage / ".backup"
+    assert planted.is_dir()
+    assert not planted.is_symlink()
+    _, manifest = BackupManager.get_latest_backup(stage)
+    assert manifest["files"]["story.txt"]["sha256"] == hashlib.sha256(b"ORIGINAL").hexdigest()
+

@@ -8,9 +8,6 @@ set -e
 #  100% persistent across SteamOS system updates (No sudo or read-only bypass required)
 # ==============================================================================
 
-REPO_URL="https://github.com/xjmac/Visual-Novel-Patch-Manager"
-TARBALL_URL="${REPO_URL}/archive/refs/heads/main.tar.gz"
-
 INSTALL_DIR="${HOME}/.local/share/vnpm"
 BIN_DIR="${HOME}/.local/bin"
 APPS_DIR="${HOME}/.local/share/applications"
@@ -21,6 +18,76 @@ DESKTOP_DIR="${HOME}/Desktop"
 SEVEN_ZIP_VERSION="26.04"
 SEVEN_ZIP_URL="https://github.com/ip7z/7zip/releases/download/${SEVEN_ZIP_VERSION}/7z2604-linux-x64.tar.xz"
 SEVEN_ZIP_SHA256="fc0327ba27e89bd086cf426dff17d77de582953cdbbc10a6576540a06853ffcd"
+
+# python-build-standalone release 20240415, install_only, from that release's SHA256SUMS.
+PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20240415/cpython-3.11.9+20240415-x86_64-unknown-linux-gnu-install_only.tar.gz"
+PY_SHA256="78b1c16a9fd032997ba92a60f46a64f795cd18ff335659dfdf6096df277b24d5"
+
+# --- fetch_checked ---
+fetch_checked() {
+    local url="$1"
+    local dest="$2"
+    local sha256="$3"
+    if ! curl -fL -o "${dest}" "${url}"; then
+        rm -f "${dest}"
+        echo "❌ Error: Failed to download ${url}."
+        return 1
+    fi
+    if ! echo "${sha256}  ${dest}" | sha256sum -c -; then
+        rm -f "${dest}"
+        echo "❌ Error: Download failed the checksum check."
+        return 1
+    fi
+}
+# --- end fetch_checked ---
+
+# --- fetch_source_tree ---
+fetch_source_tree() {
+    local dest_dir="$1"
+    local api="https://api.github.com/repos/xjmac/Visual-Novel-Patch-Manager/commits/main"
+    local sha tar_file
+    if ! sha=$(curl -fsSL \
+        -H "Accept: application/vnd.github+json" \
+        -H "User-Agent: vnpm-install" \
+        "${api}" | "${BASE_PY}" -c 'import json,sys; print(json.load(sys.stdin)["sha"])'); then
+        echo "❌ Error: Could not resolve the VNPM source commit."
+        return 1
+    fi
+    if ! [[ "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "❌ Error: Could not resolve the VNPM source commit."
+        return 1
+    fi
+    tar_file="${dest_dir}/vnpm-source.tar.gz"
+    if ! curl -fL -o "${tar_file}" "https://github.com/xjmac/Visual-Novel-Patch-Manager/archive/${sha}.tar.gz"; then
+        rm -f "${tar_file}"
+        echo "❌ Error: Failed to download VNPM source."
+        return 1
+    fi
+    # --- verify_source_archive ---
+    if ! "${BASE_PY}" - "${tar_file}" "${sha}" << 'VERIFY_SOURCE'
+import sys
+import tarfile
+path, sha = sys.argv[1], sys.argv[2]
+prefix = "Visual-Novel-Patch-Manager-" + sha
+with tarfile.open(path, "r:gz") as archive:
+    next(iter(archive))
+    comment = archive.pax_headers.get("comment", "")
+    names = archive.getnames()
+if comment != sha:
+    raise SystemExit(1)
+if not names or not all(name == prefix or name.startswith(prefix + "/") for name in names):
+    raise SystemExit(1)
+VERIFY_SOURCE
+    then
+        rm -f "${tar_file}"
+        echo "❌ Error: VNPM source archive failed the commit check."
+        return 1
+    fi
+    # --- end verify_source_archive ---
+    tar -xzf "${tar_file}" -C "${dest_dir}"
+    rm -f "${tar_file}"
+}
+# --- end fetch_source_tree ---
 
 copy_innoextract() {
     local src="$1"
@@ -85,16 +152,14 @@ else
     echo "ℹ️  System Python lacks Tkinter (standard on SteamOS). Downloading user-space Python runtime..."
     mkdir -p "${INSTALL_DIR}"
     PY_TAR="${INSTALL_DIR}/python_runtime.tar.gz"
-    PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20240415/cpython-3.11.9+20240415-x86_64-unknown-linux-gnu-install_only.tar.gz"
-    if curl -fL -o "${PY_TAR}" "${PY_URL}"; then
-        tar -xzf "${PY_TAR}" -C "${INSTALL_DIR}"
-        rm -f "${PY_TAR}"
-        BASE_PY="${INSTALL_DIR}/python/bin/python3"
-        echo "✓ Provisioned standalone Python runtime"
-    else
+    if ! fetch_checked "${PY_URL}" "${PY_TAR}" "${PY_SHA256}"; then
         echo "❌ Error: Failed to download standalone Python runtime. Please check your internet connection."
         exit 1
     fi
+    tar -xzf "${PY_TAR}" -C "${INSTALL_DIR}"
+    rm -f "${PY_TAR}"
+    BASE_PY="${INSTALL_DIR}/python/bin/python3"
+    echo "✓ Provisioned standalone Python runtime"
 fi
 
 # 2. Create Directory Structure
@@ -124,7 +189,10 @@ if [ -d "${SCRIPT_DIR}/vnpatchmanager" ] && [ -d "${SCRIPT_DIR}/assets" ]; then
 else
     echo "🌐 Downloading latest VNPM release from GitHub..."
     TMP_DIR=$(mktemp -d)
-    curl -sSL "${TARBALL_URL}" | tar -xz -C "${TMP_DIR}"
+    if ! fetch_source_tree "${TMP_DIR}"; then
+        rm -rf "${TMP_DIR}"
+        exit 1
+    fi
     SRC_EXTRACT=$(find "${TMP_DIR}" -maxdepth 1 -type d -name "Visual-Novel-Patch-Manager*" | head -n 1)
     if [ -z "${SRC_EXTRACT}" ]; then
         echo "❌ Error: Failed to download and extract VNPM archive."
@@ -148,8 +216,12 @@ fi
 
 # 5. Create Executable Launch Wrapper
 LAUNCHER="${INSTALL_DIR}/bin/vnpm"
-cat << 'EOF' > "${LAUNCHER}"
+cat > "${LAUNCHER}" << EOF
 #!/usr/bin/env bash
+PY_URL="${PY_URL}"
+PY_SHA256="${PY_SHA256}"
+EOF
+cat >> "${LAUNCHER}" << 'EOF'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
 cd "${SCRIPT_DIR}"
@@ -167,11 +239,13 @@ if [ ! -x "${VENV_PYTHON}" ] || ! "${VENV_PYTHON}" -c "import customtkinter, vdf
         BASE_PY="${SCRIPT_DIR}/python/bin/python3"
     elif ! python3 -c "import tkinter" &>/dev/null; then
         PY_TAR="${SCRIPT_DIR}/python_runtime.tar.gz"
-        curl -fL -o "${PY_TAR}" "https://github.com/astral-sh/python-build-standalone/releases/download/20240415/cpython-3.11.9+20240415-x86_64-unknown-linux-gnu-install_only.tar.gz" 2>/dev/null
-        if [ -f "${PY_TAR}" ]; then
+        if curl -fL -o "${PY_TAR}" "${PY_URL}" 2>/dev/null \
+            && echo "${PY_SHA256}  ${PY_TAR}" | sha256sum -c -; then
             tar -xzf "${PY_TAR}" -C "${SCRIPT_DIR}" 2>/dev/null
             rm -f "${PY_TAR}"
             [ -x "${SCRIPT_DIR}/python/bin/python3" ] && BASE_PY="${SCRIPT_DIR}/python/bin/python3"
+        else
+            rm -f "${PY_TAR}"
         fi
     fi
 

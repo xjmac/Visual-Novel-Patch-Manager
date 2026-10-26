@@ -1743,6 +1743,304 @@ def test_apply_patch_innoextract_symlink_rejected_after_write(temp_config_dir, t
     assert list(cache_root.iterdir()) == []
 
 
+def test_apply_patch_zip_symlink_then_file_is_not_written(temp_config_dir, tmp_path):
+    """A zip symlink followed by a file through that name never creates the outside file."""
+    import stat
+    import zipfile
+    from vnpatchmanager.exceptions import PatchSecurityError
+
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path, source_name="patch.zip")
+    outside = tmp_path / "outside-payload.txt"
+    with zipfile.ZipFile(source_dir / "patch.zip", "w") as zf:
+        link = zipfile.ZipInfo("looks_safe")
+        link.create_system = 3
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(link, str(outside).encode())
+        payload = zipfile.ZipInfo("looks_safe/payload.txt")
+        payload.create_system = 3
+        payload.external_attr = (stat.S_IFREG | 0o644) << 16
+        zf.writestr(payload, b"pwned")
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": [{"type": "extract_archive", "source": "patch.zip", "destination": "{game_dir}/"}],
+    }
+    with pytest.raises(PatchSecurityError, match="link"):
+        PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+    assert not outside.exists()
+    assert not (game_dir / "looks_safe").exists()
+    assert not (game_dir / "payload.txt").exists()
+    _assert_live_tree_untouched(game_dir)
+
+
+def _write_tar_link_then_file(path, outside):
+    import io
+    import tarfile
+
+    with tarfile.open(path, "w") as tf:
+        link = tarfile.TarInfo(name="looks_safe")
+        link.type = tarfile.SYMTYPE
+        link.linkname = str(outside)
+        tf.addfile(link)
+        data = b"pwned"
+        payload = tarfile.TarInfo(name="looks_safe/payload.txt")
+        payload.size = len(data)
+        tf.addfile(payload, io.BytesIO(data))
+
+
+def test_apply_patch_tar_symlink_then_file_is_not_written(temp_config_dir, tmp_path):
+    """A tar symlink followed by a file through that name is rejected before extract."""
+    from vnpatchmanager.exceptions import PatchSecurityError
+
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path, source_name="patch.tar")
+    outside = tmp_path / "outside-payload.txt"
+    _write_tar_link_then_file(source_dir / "patch.tar", outside)
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": [{"type": "extract_archive", "source": "patch.tar", "destination": "{game_dir}/"}],
+    }
+    with pytest.raises(PatchSecurityError, match="link"):
+        PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+    assert not outside.exists()
+    assert not (game_dir / "looks_safe").exists()
+    assert not (game_dir / "payload.txt").exists()
+    _assert_live_tree_untouched(game_dir)
+
+
+def test_tar_extract_passes_data_filter(temp_config_dir, tmp_path):
+    """A benign tar extract passes filter='data' on interpreters that support it."""
+    import inspect
+    import io
+    import tarfile
+
+    if "filter" not in inspect.signature(tarfile.TarFile.extractall).parameters:
+        pytest.skip("tarfile extraction filter requires Python 3.10.12 or newer")
+
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path, source_name="patch.tar")
+    data = b"benign tar"
+    with tarfile.open(source_dir / "patch.tar", "w") as tf:
+        info = tarfile.TarInfo(name="patch_data.rpa")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": [{"type": "extract_archive", "source": "patch.tar", "destination": "{game_dir}/"}],
+    }
+    real_extractall = tarfile.TarFile.extractall
+    seen = {}
+
+    def spy_extractall(self, path=".", members=None, *, numeric_owner=False, filter=None):
+        seen["filter"] = filter
+        return real_extractall(self, path, members, numeric_owner=numeric_owner, filter=filter)
+
+    with patch.object(tarfile.TarFile, "extractall", spy_extractall):
+        assert PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None) is True
+    assert seen.get("filter") == "data"
+    assert (game_dir / "patch_data.rpa").read_bytes() == data
+
+
+def test_tar_extract_falls_back_when_filter_is_unsupported(temp_config_dir, tmp_path):
+    """A TypeError for the filter keyword uses the manual writer and stays inside the extract dir."""
+    import io
+    import tarfile
+
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path, source_name="patch.tar")
+    outside = tmp_path / "outside-payload.txt"
+    data = b"manual tar"
+    with tarfile.open(source_dir / "patch.tar", "w") as tf:
+        info = tarfile.TarInfo(name="patch_data.rpa")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": [{"type": "extract_archive", "source": "patch.tar", "destination": "{game_dir}/"}],
+    }
+
+    def reject_filter(self, path=".", members=None, *, numeric_owner=False, filter=None):
+        if filter is not None:
+            raise TypeError("extractall() got an unexpected keyword argument 'filter'")
+        raise AssertionError("extractall ran without filter='data'")
+
+    with patch.object(tarfile.TarFile, "extractall", reject_filter):
+        assert PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None) is True
+    assert (game_dir / "patch_data.rpa").read_bytes() == data
+    assert not outside.exists()
+    assert (game_dir / "keep.txt").read_text() == "untouched"
+
+
+def test_tar_hardlink_rejected_before_write(tmp_path):
+    import io
+    import tarfile
+    from vnpatchmanager.exceptions import PatchSecurityError
+
+    arc = tmp_path / "hard.tar"
+    with tarfile.open(arc, "w") as tf:
+        data = b"pwned"
+        regular = tarfile.TarInfo(name="payload.txt")
+        regular.size = len(data)
+        tf.addfile(regular, io.BytesIO(data))
+        link = tarfile.TarInfo(name="hard")
+        link.type = tarfile.LNKTYPE
+        link.linkname = "payload.txt"
+        tf.addfile(link)
+    extract = tmp_path / "extract"
+    extract.mkdir()
+    with tarfile.open(arc) as tf:
+        with pytest.raises(PatchSecurityError, match="link"):
+            PatchExecutionEngine._safe_extract_tar(tf, extract)
+    assert list(extract.iterdir()) == []
+
+
+def test_tar_special_file_rejected_before_write(tmp_path):
+    import tarfile
+    from vnpatchmanager.exceptions import PatchSecurityError
+
+    arc = tmp_path / "fifo.tar"
+    with tarfile.open(arc, "w") as tf:
+        info = tarfile.TarInfo(name="fifo")
+        info.type = tarfile.FIFOTYPE
+        tf.addfile(info)
+    extract = tmp_path / "extract"
+    extract.mkdir()
+    with tarfile.open(arc) as tf:
+        with pytest.raises(PatchSecurityError, match="special file"):
+            PatchExecutionEngine._safe_extract_tar(tf, extract)
+    assert list(extract.iterdir()) == []
+
+
+def test_tar_extractall_typeerror_without_filter_propagates(tmp_path):
+    class Boom:
+        def getmembers(self):
+            return []
+
+        def extractall(self, path=".", members=None, *, numeric_owner=False, filter=None):
+            raise TypeError("disk full")
+
+    with pytest.raises(TypeError, match="disk full"):
+        PatchExecutionEngine._safe_extract_tar(Boom(), tmp_path)
+
+
+def test_member_destination_refuses_symlink_parent(tmp_path):
+    from vnpatchmanager.exceptions import PatchSecurityError
+
+    extract = tmp_path / "extract"
+    extract.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (extract / "looks_safe").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(PatchSecurityError, match="Symlink traversal detected"):
+        PatchExecutionEngine._member_destination(extract, "looks_safe/payload.txt", False)
+    assert not (outside / "payload.txt").exists()
+
+
+def test_write_new_file_refuses_symlink(tmp_path):
+    from vnpatchmanager.exceptions import PatchSecurityError
+
+    outside = tmp_path / "outside-payload.txt"
+    link = tmp_path / "looks_safe"
+    link.symlink_to(outside)
+    with pytest.raises(PatchSecurityError, match="Symlink traversal detected"):
+        PatchExecutionEngine._write_new_file(link, b"pwned")
+    assert not outside.exists()
+
+
+def test_record_is_link_matches_symlink_records_only():
+    assert PatchExecutionEngine._record_is_link({"Path": "game.exe", "Attributes": "A"}) is False
+    assert PatchExecutionEngine._record_is_link({"Attributes": "_ -rw-r--r--"}) is False
+    assert PatchExecutionEngine._record_is_link({"Attributes": "_ lrwxrwxrwx"}) is True
+    assert PatchExecutionEngine._record_is_link({"Symbolic Link": "/tmp/outside"}) is True
+    assert PatchExecutionEngine._record_is_link({"Hard Link": "payload.txt"}) is True
+
+
+def test_apply_patch_7z_symlink_rejected_before_extract(temp_config_dir, tmp_path):
+    listing = (
+        "Path = looks_safe\n"
+        "Attributes = _ lrwxrwxrwx\n"
+        "Symbolic Link = /tmp/outside-payload.txt\n"
+        "\n"
+        "Path = looks_safe/payload.txt\n"
+        "Attributes = _ -rw-r--r--\n"
+    )
+    _assert_archive_slip_rejected(
+        tmp_path,
+        ".7z",
+        lambda name: "/usr/bin/7z" if name == "7z" else None,
+        "l",
+        listing,
+        "link",
+    )
+
+
+def _assert_tool_wrote_escape_is_deleted(tmp_path, source_name, tool_name, plant):
+    import vnpatchmanager.patch_execution as patch_execution
+    from vnpatchmanager.exceptions import PatchSecurityError
+
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path, source_name=source_name)
+    cache_root = tmp_path / "cache-sources"
+    outside = cache_root / "escaped-payload.txt"
+    merge_calls = []
+
+    def track_merge(*args, **kwargs):
+        merge_calls.append(args)
+
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": [{
+            "type": "extract_inno_setup" if tool_name == "innoextract" else "extract_archive",
+            "source": source_name,
+            "destination": "{game_dir}/",
+        }],
+    }
+    with patch.object(patch_execution, "PATCH_SOURCE_ROOT", cache_root), \
+         _empty_tool_bin(tmp_path), \
+         patch("shutil.which", side_effect=lambda name: f"/usr/bin/{tool_name}" if name == tool_name else None), \
+         patch("subprocess.run", side_effect=plant(outside)), \
+         patch.object(PatchExecutionEngine, "_merge_tree", side_effect=track_merge), \
+         pytest.raises(PatchSecurityError, match="Symlink traversal detected"):
+        PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+    assert merge_calls == []
+    assert not outside.exists()
+    assert not (game_dir / "looks_safe").exists()
+    assert not (game_dir / "payload.txt").exists()
+    _assert_live_tree_untouched(game_dir)
+
+
+def test_apply_patch_7z_deletes_cache_file_written_through_symlink(temp_config_dir, tmp_path):
+    def plant(outside):
+        def runner(cmd, *args, **kwargs):
+            if len(cmd) > 1 and cmd[1] == "l":
+                return MagicMock(returncode=0, stdout="Path = looks_safe\n", stderr="")
+            for arg in cmd:
+                if isinstance(arg, str) and arg.startswith("-o"):
+                    extract_tmp = Path(arg[2:])
+                    extract_tmp.mkdir(parents=True, exist_ok=True)
+                    link = extract_tmp / "looks_safe"
+                    link.symlink_to(outside)
+                    link.write_bytes(b"pwned")
+            return MagicMock(returncode=0, stdout="", stderr="")
+        return runner
+
+    _assert_tool_wrote_escape_is_deleted(tmp_path, "patch.7z", "7z", plant)
+
+
+def test_apply_patch_innoextract_deletes_cache_file_written_through_symlink(temp_config_dir, tmp_path):
+    def plant(outside):
+        def runner(cmd, *args, **kwargs):
+            extract_tmp = Path(cmd[3])
+            extract_tmp.mkdir(parents=True, exist_ok=True)
+            link = extract_tmp / "looks_safe"
+            link.symlink_to(outside)
+            link.write_bytes(b"pwned")
+            return MagicMock(returncode=0, stdout="", stderr="")
+        return runner
+
+    _assert_tool_wrote_escape_is_deleted(tmp_path, "setup.exe", "innoextract", plant)
+
+
 def test_restore_via_steam_skips_destination_outside_install(tmp_path):
     game_dir = tmp_path / "Game"
     game_dir.mkdir()
@@ -1762,4 +2060,449 @@ def test_restore_via_steam_skips_destination_outside_install(tmp_path):
         assert PatchExecutionEngine.restore_via_steam(game_data, patch_data, lambda m: None) is True
     assert outside.read_text() == "keep"
     assert not inside.exists()
+
+
+def test_tool_bin_dir_uses_the_launcher_directory(monkeypatch):
+    from vnpatchmanager.patch_execution import tool_bin_dir
+
+    monkeypatch.delenv("VNPM_TOOL_BIN", raising=False)
+    assert tool_bin_dir() == Path.home() / ".local" / "share" / "vnpm" / "bin"
+
+
+def test_member_destination_rejects_parents_that_are_not_directories(tmp_path):
+    from vnpatchmanager.exceptions import PatchSecurityError
+
+    extract = tmp_path / "extract"
+    extract.mkdir()
+    with pytest.raises(PatchSecurityError, match="escapes the extract directory"):
+        PatchExecutionEngine._member_destination(extract, "foo/../../payload.txt", False)
+    (extract / "not-dir").write_text("x")
+    with pytest.raises(PatchSecurityError, match="escapes the extract directory"):
+        PatchExecutionEngine._member_destination(extract, "not-dir/child.txt", False)
+
+    made = PatchExecutionEngine._member_destination(extract, "nested/child.txt", False)
+    assert made == extract / "nested" / "child.txt"
+    assert (extract / "nested").is_dir()
+    assert not made.exists()
+    directory = PatchExecutionEngine._member_destination(extract, "only-dir", True)
+    assert directory == extract / "only-dir"
+    assert directory.is_dir()
+
+
+def test_write_new_file_replaces_a_regular_file_and_rejects_a_directory(tmp_path):
+    from vnpatchmanager.exceptions import PatchExtractionError, PatchSecurityError
+
+    target = tmp_path / "payload.bin"
+    target.write_bytes(b"old")
+    PatchExecutionEngine._write_new_file(target, b"new")
+    assert target.read_bytes() == b"new"
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    with pytest.raises(PatchSecurityError, match="escapes the extract directory"):
+        PatchExecutionEngine._write_new_file(folder, b"x")
+
+    with patch("vnpatchmanager.patch_execution.os.write", return_value=0):
+        with pytest.raises(PatchExtractionError, match="Failed to write"):
+            PatchExecutionEngine._write_new_file(tmp_path / "short.bin", b"abc")
+
+
+def test_safe_extract_zip_writes_directory_members(tmp_path):
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("subdir/", b"")
+        archive.writestr("subdir/note.txt", b"hi")
+    buffer.seek(0)
+    extract = tmp_path / "extract"
+    extract.mkdir()
+    with zipfile.ZipFile(buffer) as archive:
+        PatchExecutionEngine._safe_extract_zip(archive, extract)
+    assert (extract / "subdir" / "note.txt").read_bytes() == b"hi"
+
+
+def test_extract_tar_manually_writes_directories_and_rejects_special_files(tmp_path):
+    import io
+    import tarfile
+    from vnpatchmanager.exceptions import PatchSecurityError
+
+    archive_path = tmp_path / "manual.tar"
+    payload = b"hello"
+    with tarfile.open(archive_path, "w") as archive:
+        directory = tarfile.TarInfo("subdir")
+        directory.type = tarfile.DIRTYPE
+        archive.addfile(directory)
+        info = tarfile.TarInfo("subdir/note.txt")
+        info.size = len(payload)
+        archive.addfile(info, io.BytesIO(payload))
+        fifo = tarfile.TarInfo("subdir/fifo")
+        fifo.type = tarfile.FIFOTYPE
+        archive.addfile(fifo)
+    extract = tmp_path / "extract"
+    extract.mkdir()
+    with tarfile.open(archive_path) as archive:
+        with pytest.raises(PatchSecurityError, match="special file"):
+            PatchExecutionEngine._extract_tar_manually(archive, extract)
+    assert (extract / "subdir" / "note.txt").read_bytes() == payload
+
+
+def test_empty_destination_stays_at_the_install_root(tmp_path):
+    root = tmp_path / "Game"
+    root.mkdir()
+    assert PatchExecutionEngine._resolve_action_destination("", root) == root.resolve()
+    assert PatchExecutionEngine._resolve_action_destination(None, root) == root.resolve()
+
+
+def test_reject_archive_member_follows_a_symlink_parent(tmp_path):
+    from vnpatchmanager.exceptions import PatchSecurityError
+
+    extract = tmp_path / "extract"
+    extract.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (extract / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(PatchSecurityError, match="escapes the extract directory"):
+        PatchExecutionEngine._reject_archive_member("link/payload.txt", extract)
+    assert not (outside / "payload.txt").exists()
+
+
+def test_run_archive_listing_wraps_oserror():
+    from vnpatchmanager.exceptions import PatchExtractionError
+
+    with patch("vnpatchmanager.patch_execution.subprocess.run", side_effect=OSError("missing")):
+        with pytest.raises(PatchExtractionError, match="Failed to list archive patch.7z"):
+            PatchExecutionEngine._run_archive_listing(["7z", "l", "patch.7z"], "patch.7z")
+
+
+def test_parse_7z_records_skips_junk_and_empty_paths(tmp_path):
+    records = PatchExecutionEngine._parse_7z_records("header junk\n\nPath = game.exe\nSize = 1\n")
+    assert records == [{"Path": "game.exe", "Size": "1"}]
+
+    archive = tmp_path / "patch.7z"
+    archive.write_bytes(b"not-an-archive")
+    extract = tmp_path / "extract"
+    extract.mkdir()
+    PatchExecutionEngine._reject_7z_records(
+        [{"Path": ""}, {"Path": archive.name}, {"Path": "game.exe"}],
+        archive,
+        extract,
+    )
+
+
+def test_snapshot_cache_files_skips_missing_roots_links_and_unreadable_files(tmp_path):
+    assert PatchExecutionEngine._snapshot_cache_files(tmp_path / "missing-cache") == set()
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    real = cache / "real.txt"
+    real.write_text("r")
+    (cache / "alias").symlink_to(real)
+    odd = cache / "odd.txt"
+    odd.write_text("o")
+    real_resolve = Path.resolve
+
+    def resolve(self, *args, **kwargs):
+        if self.name == "odd.txt":
+            raise OSError("gone")
+        return real_resolve(self, *args, **kwargs)
+
+    with patch.object(Path, "resolve", resolve):
+        found = PatchExecutionEngine._snapshot_cache_files(cache)
+    assert str(real_resolve(real)) in found
+    assert all(Path(path).name != "alias" for path in found)
+    assert all(Path(path).name != "odd.txt" for path in found)
+
+
+def test_reject_extract_escapes_ignores_an_internal_link_and_fails_a_broken_one(tmp_path):
+    from vnpatchmanager.exceptions import PatchSecurityError
+
+    extract = tmp_path / "extract"
+    extract.mkdir()
+    (extract / "inside.txt").write_text("ok")
+    (extract / "alias").symlink_to(extract / "inside.txt")
+    PatchExecutionEngine._reject_extract_escapes(extract, tmp_path / "absent-cache", set())
+    assert (extract / "alias").is_symlink()
+    assert (extract / "inside.txt").read_text() == "ok"
+
+    (extract / "loop").symlink_to("loop")
+    real_resolve = Path.resolve
+
+    def resolve(self, *args, **kwargs):
+        if self.name == "loop":
+            raise OSError("too many links")
+        return real_resolve(self, *args, **kwargs)
+
+    with patch.object(Path, "resolve", resolve):
+        with pytest.raises(PatchSecurityError, match="Symlink traversal detected"):
+            PatchExecutionEngine._reject_extract_escapes(extract, tmp_path / "absent-cache", set())
+    assert (extract / "inside.txt").read_text() == "ok"
+
+
+def test_fingerprint_skips_a_missing_install_backup_parents_and_unreadable_files(tmp_path):
+    assert PatchExecutionEngine._fingerprint_install(tmp_path / "missing-install") == {}
+
+    nested = tmp_path / ".backup" / "Game"
+    nested.mkdir(parents=True)
+    (nested / "story.txt").write_text("story")
+    assert PatchExecutionEngine._fingerprint_install(nested) == {}
+
+    install = tmp_path / "Game"
+    install.mkdir()
+    (install / "story.txt").write_text("story")
+    real_stat = Path.stat
+
+    def stat(self, *args, **kwargs):
+        if self.name == "story.txt":
+            raise OSError("busy")
+        return real_stat(self, *args, **kwargs)
+
+    with patch.object(Path, "stat", stat):
+        assert PatchExecutionEngine._fingerprint_install(install) == {}
+
+
+def test_merge_tree_recreates_symlinks_without_following_the_destination(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "dir-over-dir").symlink_to("replacement-dir", target_is_directory=True)
+    (src / "dir-over-file").symlink_to("replacement-file", target_is_directory=True)
+    (src / "file-over-dir").symlink_to("payload-a")
+    (src / "file-over-file").symlink_to("payload-b")
+    (src / "plain.txt").write_text("plain")
+
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    (dest / "dir-over-dir").mkdir()
+    (dest / "dir-over-dir" / "old.txt").write_text("old")
+    (dest / "dir-over-file").write_text("old")
+    (dest / "file-over-dir").mkdir()
+    (dest / "file-over-dir" / "old.txt").write_text("old")
+    (dest / "file-over-file").write_text("old")
+
+    PatchExecutionEngine._merge_tree(src, dest)
+    assert (dest / "dir-over-dir").is_symlink()
+    assert (dest / "dir-over-dir").readlink() == Path("replacement-dir")
+    assert (dest / "dir-over-file").readlink() == Path("replacement-file")
+    assert (dest / "file-over-dir").readlink() == Path("payload-a")
+    assert (dest / "file-over-file").readlink() == Path("payload-b")
+    assert (dest / "plain.txt").read_text() == "plain"
+    assert not (dest / "dir-over-dir" / "old.txt").exists()
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "keep.txt").write_text("keep")
+    link_dest = tmp_path / "link-dest"
+    link_dest.symlink_to(real, target_is_directory=True)
+    src_link = tmp_path / "src-link"
+    src_link.mkdir()
+    (src_link / "note.txt").write_text("note")
+    PatchExecutionEngine._merge_tree(src_link, link_dest)
+    assert (real / "keep.txt").read_text() == "keep"
+    assert not (real / "note.txt").exists()
+    assert link_dest.is_dir() and not link_dest.is_symlink()
+    assert (link_dest / "note.txt").read_text() == "note"
+
+
+def test_merge_tree_replaces_directory_entries_that_are_symlinks(tmp_path):
+    """os.walk lists symlinks as files. Feed directory entries directly."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "dir-over-dir").symlink_to("replacement-dir")
+    (src / "dir-over-file").symlink_to("replacement-file")
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    (dest / "dir-over-dir").mkdir()
+    (dest / "dir-over-dir" / "old.txt").write_text("old")
+    (dest / "dir-over-file").write_text("old")
+
+    def walk_directories(top, followlinks=False):
+        yield top, ["dir-over-dir", "dir-over-file"], []
+
+    with patch("vnpatchmanager.patch_execution.os.walk", side_effect=walk_directories):
+        PatchExecutionEngine._merge_tree(src, dest)
+    assert (dest / "dir-over-dir").is_symlink()
+    assert (dest / "dir-over-dir").readlink() == Path("replacement-dir")
+    assert not (dest / "dir-over-dir" / "old.txt").exists()
+    assert (dest / "dir-over-file").readlink() == Path("replacement-file")
+
+
+def test_get_patch_status_archive_and_copy_edges(tmp_path):
+    import zipfile
+
+    game = tmp_path / "Game"
+    game.mkdir()
+    (game / "payload.bin").write_bytes(b"data")
+    (game / "missing.bin").write_bytes(b"present")
+    patch_src = tmp_path / "Patch"
+    patch_src.mkdir()
+    with zipfile.ZipFile(patch_src / "patch.zip", "w") as archive:
+        archive.writestr("docs/", b"")
+        archive.writestr("readme.txt", b"hi")
+        archive.writestr("payload.bin", b"data")
+    (patch_src / "broken.zip").write_bytes(b"PK\x03\x04not-a-zip")
+    (patch_src / "payload.bin").write_bytes(b"data")
+
+    matched = {
+        "patch_source_dir": str(patch_src),
+        "actions": [
+            {"type": "extract_archive", "source": "broken.zip", "destination": "{game_dir}/"},
+            {"type": "extract_archive", "source": "patch.zip", "destination": "{game_dir}/"},
+        ],
+    }
+    assert PatchExecutionEngine.get_patch_status(game, matched) is True
+
+    copied = {
+        "patch_source_dir": str(patch_src),
+        "actions": [{"type": "copy_file", "source": "missing.bin", "destination": "{game_dir}/"}],
+    }
+    assert PatchExecutionEngine.get_patch_status(game, copied) is True
+
+    real_stat = Path.stat
+
+    def stat(self, *args, **kwargs):
+        if self.name == "payload.bin":
+            raise OSError("busy")
+        return real_stat(self, *args, **kwargs)
+
+    sized = {
+        "patch_source_dir": str(patch_src),
+        "actions": [{"type": "copy_file", "source": "payload.bin", "destination": "{game_dir}/"}],
+    }
+    with patch.object(Path, "stat", stat):
+        assert PatchExecutionEngine.get_patch_status(game, sized) is False
+
+
+def test_apply_patch_innoextract_missing_source_names_the_folder(temp_config_dir, tmp_path):
+    from vnpatchmanager.exceptions import PatchExtractionError
+
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path, source_name="readme.txt")
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": [{
+            "type": "extract_inno_setup",
+            "source": "Setup.exe",
+            "destination": "{game_dir}/",
+        }],
+    }
+    with _empty_tool_bin(tmp_path), patch("shutil.which", return_value="/usr/bin/innoextract"):
+        with pytest.raises(PatchExtractionError, match="File not found: 'Setup.exe'"):
+            PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+    _assert_live_tree_untouched(game_dir)
+
+
+def test_apply_patch_innoextract_chmod_then_timeout(temp_config_dir, tmp_path):
+    import os
+    import subprocess
+    from vnpatchmanager.exceptions import PatchExtractionError
+
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path, source_name="setup.exe")
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": [{
+            "type": "extract_inno_setup",
+            "source": "setup.exe",
+            "destination": "{game_dir}/",
+        }],
+    }
+    real_access = os.access
+
+    def deny_setup(path, mode, *args, **kwargs):
+        if Path(path).name == "setup.exe" and mode == os.R_OK:
+            return False
+        return real_access(path, mode, *args, **kwargs)
+
+    with _empty_tool_bin(tmp_path), \
+         patch("shutil.which", return_value="/usr/bin/innoextract"), \
+         patch("vnpatchmanager.patch_execution.os.access", side_effect=deny_setup), \
+         patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["innoextract"], 300)):
+        with pytest.raises(PatchExtractionError, match="timed out"):
+            PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+    _assert_live_tree_untouched(game_dir)
+
+
+def test_restore_via_steam_removes_archive_members_and_an_added_directory(tmp_path):
+    import io
+    import os
+    import shutil
+    import tarfile
+    import zipfile
+
+    game_dir = tmp_path / "Game"
+    game_dir.mkdir()
+    added = game_dir / "added"
+    added.mkdir()
+    (added / "extra.txt").write_text("extra")
+    locked_dir = game_dir / "locked-dir"
+    locked_dir.mkdir()
+    (locked_dir / "keep.txt").write_text("keep")
+    (game_dir / "stuck.bin").write_bytes(b"stuck")
+    (game_dir / "from_zip.rpa").write_bytes(b"zip-member")
+    (game_dir / "locked.rpa").write_bytes(b"locked")
+    (game_dir / "from_tar.rpa").write_bytes(b"tar-member")
+
+    patch_src = tmp_path / "Patch"
+    patch_src.mkdir()
+    with zipfile.ZipFile(patch_src / "extra.zip", "w") as archive:
+        archive.writestr("from_zip.rpa", b"zip-member")
+        archive.writestr("locked.rpa", b"locked")
+    payload = b"tar-member"
+    info = tarfile.TarInfo(name="from_tar.rpa")
+    info.size = len(payload)
+    with tarfile.open(patch_src / "extra.tar.gz", "w:gz") as archive:
+        archive.addfile(info, io.BytesIO(payload))
+    with zipfile.ZipFile(patch_src / "broken.zip", "w") as archive:
+        archive.writestr("unread.txt", b"x")
+
+    real_zip = zipfile.ZipFile
+
+    class RaisingZip(real_zip):
+        def namelist(self):
+            if Path(self.filename).name == "broken.zip":
+                raise OSError("unreadable central directory")
+            return super().namelist()
+
+    real_unlink = Path.unlink
+
+    def selective_unlink(self, *args, **kwargs):
+        if self.name in {"stuck.bin", "locked.rpa"}:
+            raise OSError("busy")
+        return real_unlink(self, *args, **kwargs)
+
+    real_rmtree = shutil.rmtree
+
+    def selective_rmtree(path, *args, **kwargs):
+        if Path(path).name == "locked-dir":
+            raise OSError("busy")
+        return real_rmtree(path, *args, **kwargs)
+
+    game_data = {"name": "Game", "path": game_dir, "steam_app_id": 900001}
+    patch_data = {
+        "patch_source_dir": str(patch_src),
+        "actions": [
+            {"type": "run_command", "destination": "{game_dir}/"},
+            {"type": "copy_file", "source": "stuck.bin", "destination": "{game_dir}/stuck.bin"},
+            {"type": "copy_directory", "source": "added", "destination": "{game_dir}/added"},
+            {"type": "copy_directory", "source": "locked-dir", "destination": "{game_dir}/locked-dir"},
+            {"type": "extract_archive", "source": "extra.zip", "destination": "{game_dir}"},
+            {"type": "extract_archive", "source": "extra.tar.gz", "destination": "{game_dir}"},
+            {"type": "extract_archive", "source": "broken.zip", "destination": "{game_dir}"},
+        ],
+    }
+    with patch.object(Path, "unlink", selective_unlink), \
+         patch("vnpatchmanager.patch_execution.shutil.rmtree", side_effect=selective_rmtree), \
+         patch("zipfile.ZipFile", RaisingZip), \
+         patch("subprocess.Popen") as popen:
+        assert PatchExecutionEngine.restore_via_steam(game_data, patch_data, lambda m: None) is True
+        popen.assert_called_once_with(["steam", "steam://validate/900001"])
+
+    assert not added.exists()
+    assert (locked_dir / "keep.txt").read_text() == "keep"
+    assert (game_dir / "stuck.bin").read_bytes() == b"stuck"
+    assert (game_dir / "locked.rpa").read_bytes() == b"locked"
+    assert not (game_dir / "from_zip.rpa").exists()
+    assert not (game_dir / "from_tar.rpa").exists()
+    assert os.listdir(game_dir)  # the install itself was not removed
 

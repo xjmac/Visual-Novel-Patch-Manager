@@ -613,4 +613,31 @@ def test_readme_metadata_inspection_utf16_crbd2(temp_config_dir, tmp_path):
         assert repo.available_patches["2730350"]["game_name"] == "Liminal Border Part II"
 
 
+def test_title_map_logs_steam_and_database_failures(tmp_path, temp_config_dir, caplog):
+    bad_db = tmp_path / "vndb.json"
+    bad_db.write_text("{")
+    caplog.set_level(logging.DEBUG, logger="vnpatchmanager.patch_repository")
+    repo = PatchRepository(ConfigManager(), bundled_db_path=bad_db)
+    with patch(
+        "vnpatchmanager.steam_scanner.SteamScanner.get_installed_games",
+        side_effect=OSError("steam down"),
+    ):
+        assert repo.match_title_to_app_id("Example Novel") == (None, None)
+    assert "Could not index Steam games" in caplog.text
+    assert "Error loading title map" in caplog.text
+
+
+def test_match_title_returns_an_exact_token_set(tmp_path, temp_config_dir):
+    fake_db = tmp_path / "vndb.json"
+    fake_db.write_text(json.dumps({
+        "900001": {"vn_title": "The Example Novel", "patch_releases": []},
+    }))
+    repo = PatchRepository(ConfigManager(), bundled_db_path=fake_db)
+    with patch("vnpatchmanager.steam_scanner.SteamScanner.get_installed_games", return_value={}), \
+         patch("vnpatchmanager.steam_scanner.SteamScanner.get_owned_games", return_value={}):
+        aid, title = repo.match_title_to_app_id("example novel")
+    assert aid == "900001"
+    assert title == "The Example Novel"
+
+
 

@@ -1,6 +1,7 @@
 import os
 import json
 import shutil
+import stat
 import tempfile
 import time
 import subprocess
@@ -55,22 +56,113 @@ class PatchExecutionEngine:
     """Handles the actual copying of files and execution of Proton patches."""
 
     @staticmethod
+    def _reject_slip_name(name: str, extract_dir: Path, label: str) -> None:
+        """Name check for zip and tar. Keeps the slip wording existing tests expect."""
+        try:
+            PatchExecutionEngine._reject_archive_member(name, extract_dir)
+        except PatchSecurityError as exc:
+            raise PatchSecurityError(
+                f"{label} slip detected: {name} attempts to escape target directory"
+            ) from exc
+
+    @staticmethod
+    def _member_destination(extract_dir: Path, name: str, is_dir: bool) -> Path:
+        """Create real parent directories and return the member path.
+
+        Each parent is ``lstat``-ed. A symlink anywhere on the way aborts before
+        the member is opened, so a link created earlier in the archive cannot
+        receive the next file.
+        """
+        parts = [part for part in name.replace("\\", "/").split("/") if part not in ("", ".")]
+        if not parts or any(part == ".." for part in parts):
+            raise PatchSecurityError(f"Archive member escapes the extract directory: {name}")
+        current = Path(extract_dir)
+        last = len(parts) if is_dir else len(parts) - 1
+        for part in parts[:last]:
+            current = current / part
+            if current.is_symlink():
+                raise PatchSecurityError(
+                    f"Symlink traversal detected: {part} escapes {extract_dir}"
+                )
+            if current.exists():
+                if not current.is_dir():
+                    raise PatchSecurityError(
+                        f"Archive member escapes the extract directory: {name}"
+                    )
+            else:
+                current.mkdir()
+        if is_dir:
+            return current
+        return current / parts[-1]
+
+    @staticmethod
+    def _write_new_file(dest: Path, data: bytes) -> None:
+        """Write ``data`` to a new regular file. Do not follow a symlink at ``dest``."""
+        if dest.is_symlink():
+            raise PatchSecurityError(f"Symlink traversal detected: {dest.name}")
+        if dest.exists():
+            if not dest.is_file():
+                raise PatchSecurityError(f"Archive member escapes the extract directory: {dest.name}")
+            dest.unlink()
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise PatchExtractionError(f"Failed to write archive member: {dest.name}")
+                view = view[written:]
+        finally:
+            os.close(fd)
+
+    @staticmethod
     def _safe_extract_zip(zf: Any, extract_tmp: Path) -> None:
-        extract_tmp_resolved = str(extract_tmp.resolve())
-        for member in zf.namelist():
-            member_path = str((extract_tmp / member).resolve())
-            if os.path.commonpath([extract_tmp_resolved, member_path]) != extract_tmp_resolved:
-                raise PatchSecurityError(f"Zip slip detected: {member} attempts to escape target directory")
-        zf.extractall(extract_tmp)
+        infos = zf.infolist()
+        for info in infos:
+            PatchExecutionEngine._reject_slip_name(info.filename, extract_tmp, "Zip")
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise PatchSecurityError(f"Archive member is a link: {info.filename}")
+        for info in infos:
+            is_dir = info.is_dir() or info.filename.endswith("/")
+            if is_dir:
+                PatchExecutionEngine._member_destination(extract_tmp, info.filename, True)
+                continue
+            dest = PatchExecutionEngine._member_destination(extract_tmp, info.filename, False)
+            PatchExecutionEngine._write_new_file(dest, zf.read(info))
+
+    @staticmethod
+    def _extract_tar_manually(tar: Any, extract_tmp: Path) -> None:
+        """Write regular tar members without ``extractall``. Used when ``filter`` is absent."""
+        for member in tar.getmembers():
+            if member.isdir():
+                PatchExecutionEngine._member_destination(extract_tmp, member.name, True)
+                continue
+            if not member.isfile():
+                raise PatchSecurityError(f"Archive member is a special file: {member.name}")
+            dest = PatchExecutionEngine._member_destination(extract_tmp, member.name, False)
+            source = tar.extractfile(member)
+            try:
+                data = b"" if source is None else source.read()
+            finally:
+                if source is not None:
+                    source.close()
+            PatchExecutionEngine._write_new_file(dest, data)
 
     @staticmethod
     def _safe_extract_tar(tar: Any, extract_tmp: Path) -> None:
-        extract_tmp_resolved = str(extract_tmp.resolve())
         for member in tar.getmembers():
-            member_path = str((extract_tmp / member.name).resolve())
-            if os.path.commonpath([extract_tmp_resolved, member_path]) != extract_tmp_resolved:
-                raise PatchSecurityError(f"Tar slip detected: {member.name} attempts to escape target directory")
-        tar.extractall(extract_tmp)
+            PatchExecutionEngine._reject_slip_name(member.name, extract_tmp, "Tar")
+            if member.issym() or member.islnk():
+                raise PatchSecurityError(f"Archive member is a link: {member.name}")
+            if not member.isdir() and not member.isfile():
+                raise PatchSecurityError(f"Archive member is a special file: {member.name}")
+        try:
+            tar.extractall(extract_tmp, filter="data")
+        except TypeError as exc:
+            if "filter" not in str(exc):
+                raise
+            PatchExecutionEngine._extract_tar_manually(tar, extract_tmp)
 
     @staticmethod
     def _validate_extracted_tree(extract_dir: Path) -> None:
@@ -153,29 +245,139 @@ class PatchExecutionEngine:
         return result.stdout or ""
 
     @staticmethod
-    def _list_7z_members(archive: Path, tool: str) -> list:
+    def _parse_7z_records(stdout: str) -> list:
+        """Split ``7z l -ba -slt`` output into ``Key = value`` records."""
+        records = []
+        current: Dict[str, str] = {}
+        for line in stdout.splitlines():
+            if not line.strip():
+                if current:
+                    records.append(current)
+                    current = {}
+                continue
+            if " = " not in line:
+                continue
+            key, value = line.split(" = ", 1)
+            current[key.strip()] = value.strip()
+        if current:
+            records.append(current)
+        return records
+
+    @staticmethod
+    def _record_is_link(record: Dict[str, str]) -> bool:
+        """True when a 7z record is a symlink or a hard link.
+
+        A Unix mode token such as ``lrwxrwxrwx`` counts. A Windows attribute
+        such as ``A`` does not.
+        """
+        for key in record:
+            lowered = key.lower()
+            if lowered in {"symbolic link", "hard link"}:
+                return True
+        for token in record.get("Attributes", "").split():
+            if len(token) == 10 and token[0] == "l" and set(token[1:]) <= set("rwxstST-"):
+                return True
+        return False
+
+    @staticmethod
+    def _list_7z_records(archive: Path, tool: str) -> list:
         stdout = PatchExecutionEngine._run_archive_listing(
             [tool, "l", "-ba", "-slt", str(archive)],
             archive.name,
         )
-        ignored = {archive.name, str(archive), str(archive.resolve())}
-        names = []
-        for line in stdout.splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("Path = "):
-                continue
-            value = stripped.split(" = ", 1)[1]
-            if value in ignored:
-                continue
-            names.append(value)
-        if not names:
-            raise PatchExtractionError(f"7z listing produced no members: {archive.name}")
-        return names
+        return PatchExecutionEngine._parse_7z_records(stdout)
+
+    @staticmethod
+    def _ignored_7z_paths(archive: Path) -> set:
+        return {archive.name, str(archive), str(archive.resolve())}
 
     @staticmethod
     def _reject_listed_members(names: list, extract_dir: Path) -> None:
         for name in names:
             PatchExecutionEngine._reject_archive_member(name, extract_dir)
+
+    @staticmethod
+    def _reject_7z_records(records: list, archive: Path, extract_dir: Path) -> None:
+        """Reject link members and escaping names before ``7z x``."""
+        ignored = PatchExecutionEngine._ignored_7z_paths(archive)
+        names = []
+        for record in records:
+            value = record.get("Path", "")
+            if not value or value in ignored:
+                continue
+            if PatchExecutionEngine._record_is_link(record):
+                raise PatchSecurityError(f"Archive member is a link: {value}")
+            names.append(value)
+        if not names:
+            raise PatchExtractionError(f"7z listing produced no members: {archive.name}")
+        PatchExecutionEngine._reject_listed_members(names, extract_dir)
+
+    @staticmethod
+    def _snapshot_cache_files(cache_root: Path) -> set:
+        """Resolved paths of regular files already under the patch-source cache."""
+        found = set()
+        if not cache_root.exists():
+            return found
+        for root, _dirs, files in os.walk(cache_root, followlinks=False):
+            root_path = Path(root)
+            for name in files:
+                path = root_path / name
+                if path.is_symlink():
+                    continue
+                try:
+                    found.add(str(path.resolve()))
+                except OSError:
+                    continue
+        return found
+
+    @staticmethod
+    def _path_is_within(root: Path, candidate: Path) -> bool:
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            return False
+        return True
+
+    @staticmethod
+    def _reject_extract_escapes(extract_dir: Path, cache_root: Path, before: set) -> None:
+        """Delete a new cache file written through an escaping symlink, then fail.
+
+        Targets outside the patch-source cache are left in place. A pre-existing
+        cache file is left in place. Directory targets are not removed.
+        """
+        cache_resolved = Path(cache_root).resolve()
+        extract_resolved = Path(extract_dir).resolve()
+        escaped = False
+        for root, dirs, files in os.walk(extract_dir, followlinks=False):
+            root_path = Path(root)
+            for name in dirs + files:
+                path = root_path / name
+                if not path.is_symlink():
+                    continue
+                try:
+                    target = path.resolve()
+                except OSError:
+                    escaped = True
+                    continue
+                if PatchExecutionEngine._path_is_within(extract_resolved, target):
+                    continue
+                escaped = True
+                if (
+                    not PatchExecutionEngine._path_is_within(cache_resolved, target)
+                    or target == cache_resolved
+                ):
+                    continue
+                if str(target) not in before and target.is_file() and not target.is_symlink():
+                    target.unlink()
+        if escaped:
+            raise PatchSecurityError(
+                f"Symlink traversal detected: extract link escapes {extract_dir}"
+            )
+
+    @staticmethod
+    def _finish_extract(extract_dir: Path, before: set) -> None:
+        PatchExecutionEngine._reject_extract_escapes(extract_dir, PATCH_SOURCE_ROOT, before)
+        PatchExecutionEngine._validate_extracted_tree(extract_dir)
 
     @staticmethod
     def get_patch_status(
@@ -766,6 +968,7 @@ class PatchExecutionEngine:
                     cmd = [innoextract, "-s", "-d", str(extract_tmp), str(exe_file)]
                     logger.debug(f"Running innoextract command: {cmd}")
 
+                    before_extract = PatchExecutionEngine._snapshot_cache_files(PATCH_SOURCE_ROOT)
                     try:
                         process = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
                     except subprocess.TimeoutExpired:
@@ -774,11 +977,12 @@ class PatchExecutionEngine:
                         logger.error(f"innoextract Error Output:\n{process.stderr}\n{process.stdout}")
                         raise PatchExtractionError(f"innoextract failed with code {process.returncode}")
 
+                    # A link in the tool output must fail before app/ is followed or merged.
+                    PatchExecutionEngine._finish_extract(extract_tmp, before_extract)
+
                     # Check if the "app" folder exists. If so, that's what we want to copy.
                     app_dir = extract_tmp / "app"
                     source_copy_dir = app_dir if app_dir.exists() else extract_tmp
-
-                    PatchExecutionEngine._validate_extracted_tree(extract_tmp)
 
                     log_callback("Copying extracted files to game directory...")
                     PatchExecutionEngine._merge_tree(source_copy_dir, dest_path)
@@ -794,6 +998,7 @@ class PatchExecutionEngine:
                     log_callback(f"Extracting {arc_file.name} to game directory...")
                     extract_tmp = working_source / f"extracted_{arc_file.stem}"
                     arc_name = arc_file.name.lower()
+                    before_extract = PatchExecutionEngine._snapshot_cache_files(PATCH_SOURCE_ROOT)
 
                     if arc_name.endswith('.zip'):
                         import zipfile
@@ -811,8 +1016,9 @@ class PatchExecutionEngine:
                         seven_zip = resolve_tool("7z")
                         if not seven_zip:
                             raise PatchExtractionError(missing_tool_message("7z"))
-                        PatchExecutionEngine._reject_listed_members(
-                            PatchExecutionEngine._list_7z_members(arc_file, seven_zip),
+                        PatchExecutionEngine._reject_7z_records(
+                            PatchExecutionEngine._list_7z_records(arc_file, seven_zip),
+                            arc_file,
                             extract_tmp,
                         )
                         dest_path.mkdir(parents=True, exist_ok=True)
@@ -827,7 +1033,7 @@ class PatchExecutionEngine:
                             f"Supported suffixes: {_SUPPORTED_ARCHIVE_SUFFIXES}."
                         )
 
-                    PatchExecutionEngine._validate_extracted_tree(extract_tmp)
+                    PatchExecutionEngine._finish_extract(extract_tmp, before_extract)
 
                     PatchExecutionEngine._merge_tree(extract_tmp, dest_path)
 

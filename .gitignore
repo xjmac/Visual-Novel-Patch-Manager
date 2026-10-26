@@ -13,6 +13,7 @@ venv/
 *.log
 .pytest_cache/
 .coverage
+coverage.json
 htmlcov/
 .ruff_cache/
 

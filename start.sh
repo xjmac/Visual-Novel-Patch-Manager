@@ -14,18 +14,24 @@ elif ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import tkinter" &>/de
     echo "ℹ️  System Python lacks Tkinter (standard on SteamOS). Downloading user-space Python runtime..."
     PY_TAR="$APP_DIR/python_runtime.tar.gz"
     PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20240415/cpython-3.11.9+20240415-x86_64-unknown-linux-gnu-install_only.tar.gz"
-    if curl -fL -o "$PY_TAR" "$PY_URL"; then
-        mkdir -p "$APP_DIR/.python_tmp"
-        tar -xzf "$PY_TAR" -C "$APP_DIR/.python_tmp"
-        rm -rf "$APP_DIR/.python"
-        mv "$APP_DIR/.python_tmp/python" "$APP_DIR/.python"
-        rm -rf "$APP_DIR/.python_tmp" "$PY_TAR"
-        BASE_PY="$APP_DIR/.python/bin/python3"
-        echo "✓ Provisioned standalone Python runtime"
-    else
+    PY_SHA256="78b1c16a9fd032997ba92a60f46a64f795cd18ff335659dfdf6096df277b24d5"
+    if ! curl -fL -o "$PY_TAR" "$PY_URL"; then
+        rm -f "$PY_TAR"
         echo "ERROR: Failed to download standalone Python runtime."
         exit 1
     fi
+    if ! echo "${PY_SHA256}  ${PY_TAR}" | sha256sum -c -; then
+        rm -f "$PY_TAR"
+        echo "ERROR: Standalone Python download failed the checksum check."
+        exit 1
+    fi
+    mkdir -p "$APP_DIR/.python_tmp"
+    tar -xzf "$PY_TAR" -C "$APP_DIR/.python_tmp"
+    rm -rf "$APP_DIR/.python"
+    mv "$APP_DIR/.python_tmp/python" "$APP_DIR/.python"
+    rm -rf "$APP_DIR/.python_tmp" "$PY_TAR"
+    BASE_PY="$APP_DIR/.python/bin/python3"
+    echo "✓ Provisioned standalone Python runtime"
 fi
 
 # Create virtual environment if missing

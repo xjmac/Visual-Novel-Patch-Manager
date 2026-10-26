@@ -1183,3 +1183,26 @@ def test_game_detail_modal_uses_get_hero_image(tmp_path):
 
     root.destroy()
 
+
+def test_wait_job_times_out_while_the_job_is_still_running(tmp_path):
+    client = VNPMClient(socket_path=tmp_path / "missing.sock")
+    clock = iter((0.0, 0.0, 5.0))
+    with patch.object(client, "get_job", return_value={"job_id": "job-1", "status": "running"}), \
+         patch("vnpatchmanager.ipc_service.time.monotonic", side_effect=lambda: next(clock)), \
+         patch("vnpatchmanager.ipc_service.time.sleep") as slept:
+        with pytest.raises(TimeoutError, match="still running"):
+            client.wait_job("job-1", timeout=1.0, poll_interval=0.25)
+    slept.assert_called_once_with(0.25)
+
+
+def test_ipc_server_stop_ignores_close_and_unlink_errors(tmp_path):
+    sock = tmp_path / "vnpm.sock"
+    sock.write_text("")
+    server = IPCServer(service=MagicMock(), socket_path=sock)
+    server._server_sock = MagicMock()
+    server._server_sock.close.side_effect = OSError("already closed")
+    with patch.object(Path, "unlink", side_effect=OSError("busy")):
+        server.stop()
+    assert server.running is False
+    assert sock.exists()
+

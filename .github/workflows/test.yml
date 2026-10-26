@@ -39,7 +39,8 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y xvfb
         python -m pytest --version
-        xvfb-run -a python -m pytest --cov=vnpatchmanager --cov-report=term-missing --cov-fail-under=80 tests/
+        xvfb-run -a python -m pytest --cov=vnpatchmanager --cov-report=term-missing --cov-report=json --cov-fail-under=80 tests/
+        python scripts/check_coverage.py coverage.json
 
   decky:
     runs-on: ubuntu-24.04
