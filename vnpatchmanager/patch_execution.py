@@ -55,6 +55,9 @@ def missing_tool_message(name: str) -> str:
 class PatchExecutionEngine:
     """Handles the actual copying of files and execution of Proton patches."""
 
+    _SEVEN_ZIP_LIST_TIMEOUT = 300
+    _SEVEN_ZIP_EXTRACT_TIMEOUT = 900
+
     @staticmethod
     def _reject_slip_name(name: str, extract_dir: Path, label: str) -> None:
         """Name check for zip and tar. Keeps the slip wording existing tests expect."""
@@ -123,6 +126,14 @@ class PatchExecutionEngine:
             mode = info.external_attr >> 16
             if stat.S_ISLNK(mode):
                 raise PatchSecurityError(f"Archive member is a link: {info.filename}")
+        file_count = 0
+        total_bytes = 0
+        for info in infos:
+            if info.is_dir() or info.filename.endswith("/"):
+                continue
+            file_count += 1
+            total_bytes += info.file_size
+        PatchExecutionEngine._reject_declared_bounds(file_count, total_bytes, "Archive")
         for info in infos:
             is_dir = info.is_dir() or info.filename.endswith("/")
             if is_dir:
@@ -157,6 +168,14 @@ class PatchExecutionEngine:
                 raise PatchSecurityError(f"Archive member is a link: {member.name}")
             if not member.isdir() and not member.isfile():
                 raise PatchSecurityError(f"Archive member is a special file: {member.name}")
+        file_count = 0
+        total_bytes = 0
+        for member in tar.getmembers():
+            if not member.isfile():
+                continue
+            file_count += 1
+            total_bytes += member.size
+        PatchExecutionEngine._reject_declared_bounds(file_count, total_bytes, "Archive")
         try:
             tar.extractall(extract_tmp, filter="data")
         except TypeError as exc:
@@ -234,7 +253,10 @@ class PatchExecutionEngine:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                timeout=PatchExecutionEngine._SEVEN_ZIP_LIST_TIMEOUT,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise PatchExtractionError("7z timed out after 5 minutes.") from exc
         except OSError as exc:
             raise PatchExtractionError(f"Failed to list archive {archive_name}: {exc}") from exc
         if result.returncode != 0:
@@ -292,25 +314,87 @@ class PatchExecutionEngine:
         return {archive.name, str(archive), str(archive.resolve())}
 
     @staticmethod
-    def _reject_listed_members(names: list, extract_dir: Path) -> None:
-        for name in names:
-            PatchExecutionEngine._reject_archive_member(name, extract_dir)
+    def _record_is_directory(record: Dict[str, str]) -> bool:
+        """True when a 7z record is a directory and should not count toward the file cap."""
+        if record.get("Folder", "") == "+":
+            return True
+        path = record.get("Path", "")
+        if path.endswith("/") or path.endswith("\\"):
+            return True
+        for token in record.get("Attributes", "").split():
+            if len(token) == 10 and token[0] == "d" and set(token[1:]) <= set("rwxstST-"):
+                return True
+        return False
+
+    @staticmethod
+    def _reject_declared_bounds(file_count: int, total_bytes: int, label: str) -> None:
+        """Refuse a listing or unpacked tree past the documented file or byte ceiling."""
+        if file_count > BackupManager.MAX_BOUND_FILES:
+            raise PatchExtractionError(
+                f"{label} has {file_count} files, over the limit of {BackupManager.MAX_BOUND_FILES}."
+            )
+        if total_bytes > BackupManager.MAX_BOUND_BYTES:
+            raise PatchExtractionError(
+                f"{label} declares {total_bytes} bytes, over the limit of {BackupManager.MAX_BOUND_BYTES}."
+            )
+
+    @staticmethod
+    def _reject_unpacked_tree(extract_dir: Path) -> None:
+        """Refuse an unpacked archive or Inno tree before it is merged into the stage.
+
+        Symlinks are not followed and are not counted. The caller deletes the
+        temp tree when this raises.
+        """
+        file_count = 0
+        total_bytes = 0
+        for root, dirs, files in os.walk(extract_dir, followlinks=False):
+            root_path = Path(root)
+            dirs[:] = [directory for directory in dirs if not (root_path / directory).is_symlink()]
+            for name in files:
+                path = root_path / name
+                if path.is_symlink():
+                    continue
+                file_count += 1
+                try:
+                    total_bytes += path.stat().st_size
+                except OSError as exc:
+                    raise PatchExtractionError(f"Cannot measure unpacked file {name}: {exc}") from exc
+        PatchExecutionEngine._reject_declared_bounds(file_count, total_bytes, extract_dir.name)
 
     @staticmethod
     def _reject_7z_records(records: list, archive: Path, extract_dir: Path) -> None:
-        """Reject link members and escaping names before ``7z x``."""
+        """Reject link members, escaping names, and oversized listings before ``7z x``.
+
+        A file record with a missing or negative ``Size`` is refused. Directory
+        records are checked for path safety and are not counted.
+        """
         ignored = PatchExecutionEngine._ignored_7z_paths(archive)
         names = []
+        file_count = 0
+        total_bytes = 0
         for record in records:
             value = record.get("Path", "")
             if not value or value in ignored:
                 continue
             if PatchExecutionEngine._record_is_link(record):
                 raise PatchSecurityError(f"Archive member is a link: {value}")
+            PatchExecutionEngine._reject_archive_member(value, extract_dir)
             names.append(value)
+            if PatchExecutionEngine._record_is_directory(record):
+                continue
+            try:
+                size = int(record.get("Size", ""))
+            except (TypeError, ValueError):
+                size = -1
+            if size < 0:
+                raise PatchExtractionError(
+                    f"Archive {archive.name} has no declared size for {value}."
+                )
+            file_count += 1
+            total_bytes += size
         if not names:
             raise PatchExtractionError(f"7z listing produced no members: {archive.name}")
-        PatchExecutionEngine._reject_listed_members(names, extract_dir)
+        PatchExecutionEngine._reject_declared_bounds(file_count, total_bytes, archive.name)
 
     @staticmethod
     def _snapshot_cache_files(cache_root: Path) -> set:
@@ -387,9 +471,13 @@ class PatchExecutionEngine:
     ) -> bool:
         """
         Checks if a patch is applied to the game directory.
-        1. Checks for VNPM .patch_applied.json tracking manifest.
-        2. If patch_data is supplied, checks if the patch's target files/payloads exist in game directory.
-        3. Checks for well-known engine 18+ patch signature files.
+        1. Any ``.patch_applied.json`` counts, including an older file that has
+           no source hash. The file is not parsed.
+        2. A copy whose source file is missing counts when the installed file
+           exists and the name is not a stock archive. A same-size file, a
+           directory copy, and a zip member do not.
+        3. Well-known engine signature files count. ``ReadMe-Install Instruction.txt``
+           does not.
         """
         if not game_install_path:
             return False
@@ -420,59 +508,21 @@ class PatchExecutionEngine:
                 dest_clean = destination.replace("{game_dir}", "").strip("/\\")
                 target_dir = (game_path / dest_clean) if dest_clean else game_path
 
-                # Specific patch payload files or directory copies
-                if atype in ("copy_file", "copy_directory"):
-                    src_check = (patch_src_dir / source) if patch_src_dir.exists() else None
-                    if source in [".", "patch_data"] or (src_check and src_check.is_dir()):
-                        src_dir = (patch_src_dir / source) if source != "." else patch_src_dir
-                        if src_dir.exists() and src_dir.is_dir():
-                            src_files = [f for f in src_dir.glob("*") if f.is_file() and not f.name.endswith(".txt")]
-                            for sf in src_files:
-                                installed_file = target_dir / sf.name
-                                if not installed_file.exists():
-                                    installed_file = game_path / sf.name
-                                if installed_file.exists():
-                                    try:
-                                        if installed_file.stat().st_size == sf.stat().st_size:
-                                            return True
-                                    except OSError:
-                                        pass
-                    else:
-                        src_file = patch_src_dir / source if patch_src_dir.exists() else None
-                        installed_file = target_dir / source if (source.endswith(".rpa") or dest_clean) else (game_path / source)
-                        if not installed_file.exists():
-                            installed_file = (game_path / "game" / source) if source.endswith(".rpa") else (game_path / source)
-
-                        if installed_file.exists() and installed_file.is_file():
-                            if src_file and src_file.exists() and src_file.is_file():
-                                try:
-                                    if installed_file.stat().st_size == src_file.stat().st_size:
-                                        return True
-                                except OSError:
-                                    pass
-                            else:
-                                if source.lower() not in ["assets.rpa", "archive.rpa", "data.xp3"]:
-                                    return True
-
-                # Archive extraction
-                if atype == "extract_archive":
-                    arc_path = patch_src_dir / source if patch_src_dir.exists() else None
-                    if arc_path and arc_path.exists():
-                        if source.lower().endswith(".zip"):
-                            try:
-                                import zipfile
-                                with zipfile.ZipFile(arc_path, "r") as zf:
-                                    for info in zf.infolist():
-                                        if info.is_dir() or info.filename.endswith(".txt"):
-                                            continue
-                                        fname = Path(info.filename).name
-                                        installed_f = target_dir / fname
-                                        if not installed_f.exists():
-                                            installed_f = game_path / fname
-                                        if installed_f.exists() and installed_f.stat().st_size == info.file_size:
-                                            return True
-                            except Exception as e:
-                                logger.warning(f"Error checking zip members: {e}")
+                if atype not in ("copy_file", "copy_directory"):
+                    continue
+                src_check = (patch_src_dir / source) if patch_src_dir.exists() else None
+                if source in [".", "patch_data"] or (src_check and src_check.is_dir()):
+                    continue
+                src_file = patch_src_dir / source if patch_src_dir.exists() else None
+                if src_file and src_file.exists() and src_file.is_file():
+                    continue
+                if source.lower() in ["assets.rpa", "archive.rpa", "data.xp3"]:
+                    continue
+                installed_file = target_dir / source if (source.endswith(".rpa") or dest_clean) else (game_path / source)
+                if not installed_file.exists():
+                    installed_file = (game_path / "game" / source) if source.endswith(".rpa") else (game_path / source)
+                if installed_file.exists() and installed_file.is_file():
+                    return True
 
         # 3. Known Engine Patch Signature files
         game_sub = game_path / "game"
@@ -494,10 +544,6 @@ class PatchExecutionEngine:
 
         # CatSystem2 / NOA patches
         if (game_path / "patch1.noa").exists() or (game_path / "patch.noa").exists():
-            return True
-
-        # BGI patch files
-        if (game_path / "ReadMe-Install Instruction.txt").exists():
             return True
 
         return False
@@ -946,6 +992,23 @@ class PatchExecutionEngine:
                 BackupManager._place_file(src_file, dest_file)
 
     @staticmethod
+    def _hash_source_files(root: Path) -> Dict[str, str]:
+        """Sha256 of each regular file under ``root``. Symlinks are skipped."""
+        hashes: Dict[str, str] = {}
+        root = Path(root)
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current = Path(dirpath)
+            dirnames[:] = [
+                directory for directory in dirnames if not (current / directory).is_symlink()
+            ]
+            for name in filenames:
+                path = current / name
+                if path.is_symlink():
+                    continue
+                hashes[path.relative_to(root).as_posix()] = BackupManager.compute_sha256(path)
+        return hashes
+
+    @staticmethod
     def apply_patch(
         game_data: GameData,
         patch_data: PatchData,
@@ -969,6 +1032,7 @@ class PatchExecutionEngine:
             BackupManager.recover_interrupted_swap(install_dir)
             if not install_dir.exists():
                 raise BackupError(f"Game directory does not exist: {install_dir}")
+            BackupManager.sweep_abandoned_stages(install_dir)
 
             # Fingerprint the live tree before any staging so a leaked write aborts the commit.
             live_baseline = PatchExecutionEngine._fingerprint_install(install_dir)
@@ -1005,6 +1069,8 @@ class PatchExecutionEngine:
                 # Local mode (which is often an fstab NAS mount).
                 # We copy to local disk to avoid Wine mmap/locking crashes.
                 shutil.copytree(source_dir, working_source, dirs_exist_ok=True)
+
+            source_files = PatchExecutionEngine._hash_source_files(working_source)
 
             # 2. Execute Actions
             for i, action in enumerate(actions):
@@ -1079,6 +1145,7 @@ class PatchExecutionEngine:
                     source_copy_dir = app_dir if app_dir.exists() else extract_tmp
 
                     log_callback("Copying extracted files to game directory...")
+                    PatchExecutionEngine._reject_unpacked_tree(source_copy_dir)
                     PatchExecutionEngine._merge_tree(source_copy_dir, dest_path)
 
                 elif action_type == 'extract_archive':
@@ -1117,10 +1184,14 @@ class PatchExecutionEngine:
                         )
                         dest_path.mkdir(parents=True, exist_ok=True)
                         extract_tmp.mkdir(exist_ok=True)
-                        subprocess.run(
-                            [seven_zip, "x", "-y", f"-o{extract_tmp}", str(arc_file)],
-                            check=True,
-                        )
+                        try:
+                            subprocess.run(
+                                [seven_zip, "x", "-y", f"-o{extract_tmp}", str(arc_file)],
+                                check=True,
+                                timeout=PatchExecutionEngine._SEVEN_ZIP_EXTRACT_TIMEOUT,
+                            )
+                        except subprocess.TimeoutExpired as exc:
+                            raise PatchExtractionError("7z timed out after 15 minutes.") from exc
                     else:
                         raise PatchExtractionError(
                             f"Unsupported archive type '{arc_file.name}'. "
@@ -1128,6 +1199,7 @@ class PatchExecutionEngine:
                         )
 
                     PatchExecutionEngine._finish_extract(extract_tmp, before_extract)
+                    PatchExecutionEngine._reject_unpacked_tree(extract_tmp)
 
                     PatchExecutionEngine._merge_tree(extract_tmp, dest_path)
 
@@ -1208,6 +1280,9 @@ class PatchExecutionEngine:
                 "proton_action_ran": any(
                     action.get("type") == "run_proton_executable" for action in actions
                 ),
+                "source_path": str(source_dir) if source_dir else "",
+                "actions": actions,
+                "source_files": source_files,
             }
             with open(tracking_file, 'w') as f:
                 json.dump(metadata, f)

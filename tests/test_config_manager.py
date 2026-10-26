@@ -61,11 +61,44 @@ def test_save_config(temp_config_dir):
         saved = json.load(f)
     assert saved["mode"] == "smb"
     assert saved["smb_server"] == "192.168.1.200"
+    assert not (cfg_dir / "config.json.vnpm-partial").exists()
+
+
+def test_torn_config_save_leaves_the_previous_json(temp_config_dir):
+    cfg_dir, cfg_file = temp_config_dir
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    original = '{"mode": "local", "local_path": "keep"}\n'
+    cfg_file.write_text(original)
+    cm = ConfigManager()
+    cm.config["mode"] = "smb"
+    cm.config["local_path"] = "changed"
+    with patch("vnpatchmanager.config_manager.os.replace", side_effect=OSError("crash")):
+        cm.save_config()
+    assert cfg_file.read_text() == original
+    assert not (cfg_dir / "config.json.vnpm-partial").exists()
+
+
+def test_config_save_dump_failure_leaves_the_previous_json(temp_config_dir):
+    cfg_dir, cfg_file = temp_config_dir
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    original = '{"mode": "local", "local_path": "keep"}\n'
+    cfg_file.write_text(original)
+    cm = ConfigManager()
+    cm.config["local_path"] = "changed"
+    with patch("vnpatchmanager.config_manager.json.dump", side_effect=OSError("disk full")):
+        cm.save_config()
+    assert cfg_file.read_text() == original
+    assert not (cfg_dir / "config.json.vnpm-partial").exists()
 
 
 def test_save_config_exception_handling(temp_config_dir, caplog):
     cfg_dir, cfg_file = temp_config_dir
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    original = '{"mode": "local", "local_path": "keep"}'
+    cfg_file.write_text(original)
     cm = ConfigManager()
+    cm.config["mode"] = "smb"
     with patch("os.open", side_effect=PermissionError("Mock Permission Denied")):
         cm.save_config()
     assert "Failed to save config" in caplog.text
+    assert cfg_file.read_text() == original

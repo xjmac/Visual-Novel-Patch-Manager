@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -511,4 +512,71 @@ def test_replace_stage_backup_unlinks_a_planted_file(tmp_path):
     assert not planted.is_symlink()
     _, manifest = BackupManager.get_latest_backup(stage)
     assert manifest["files"]["story.txt"]["sha256"] == hashlib.sha256(b"ORIGINAL").hexdigest()
+
+
+def test_create_backup_logs_start_progress_and_file_count(tmp_path, caplog):
+    game_dir = tmp_path / "Game"
+    game_dir.mkdir()
+    (game_dir / "a.txt").write_text("a")
+    (game_dir / "b.txt").write_text("b")
+    logs = []
+    caplog.set_level(logging.INFO, logger="vnpatchmanager.backup_manager")
+    with patch.object(BackupManager, "_BACKUP_PROGRESS_INTERVAL", 1):
+        BackupManager.create_backup(
+            game_dir,
+            "900001",
+            "Synthetic Visual Novel",
+            log_callback=logs.append,
+        )
+    messages = [record.message for record in caplog.records]
+    assert any(message.startswith("Creating backup for Synthetic Visual Novel in backup_") for message in messages)
+    assert any("Backup progress for Synthetic Visual Novel: 1 files" in message for message in messages)
+    assert any("Backup complete for Synthetic Visual Novel: 2 files" in message for message in messages)
+    assert any("Backup progress for Synthetic Visual Novel: 1 files" in line for line in logs)
+    assert any("Backup complete: 2 files cataloged." in line for line in logs)
+
+
+def test_sweep_abandoned_stages_removes_only_this_install(tmp_path, caplog):
+    install = tmp_path / "Game"
+    install.mkdir()
+    dead = tmp_path / ".Game.vnpm-stage-dead"
+    dead.mkdir()
+    (dead / "leftover.txt").write_text("old")
+    stray = tmp_path / ".Game.vnpm-stage-file"
+    stray.write_text("stray")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "marker.txt").write_text("safe")
+    link = tmp_path / ".Game.vnpm-stage-link"
+    link.symlink_to(outside, target_is_directory=True)
+    other = tmp_path / ".Other.vnpm-stage-keep"
+    other.mkdir()
+    old = tmp_path / ".Game.vnpm-old"
+    old.mkdir()
+    caplog.set_level(logging.INFO, logger="vnpatchmanager.backup_manager")
+    BackupManager.sweep_abandoned_stages(install)
+    assert not dead.exists()
+    assert not stray.exists()
+    assert not link.exists()
+    assert (outside / "marker.txt").read_text() == "safe"
+    assert other.is_dir()
+    assert old.is_dir()
+    assert "Removed abandoned stage .Game.vnpm-stage-dead" in caplog.text
+
+
+def test_sweep_abandoned_stages_logs_removal_failures(tmp_path, caplog):
+    install = tmp_path / "Game"
+    install.mkdir()
+    dead = tmp_path / ".Game.vnpm-stage-dead"
+    dead.mkdir()
+    caplog.set_level(logging.WARNING, logger="vnpatchmanager.backup_manager")
+    with patch("vnpatchmanager.backup_manager.shutil.rmtree", side_effect=OSError("busy")):
+        BackupManager.sweep_abandoned_stages(install)
+    assert dead.exists()
+    assert "Failed to remove abandoned stage" in caplog.text
+
+    caplog.clear()
+    with patch.object(Path, "iterdir", side_effect=OSError("denied")):
+        BackupManager.sweep_abandoned_stages(install)
+    assert "Cannot list staging siblings" in caplog.text
 

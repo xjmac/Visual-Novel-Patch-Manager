@@ -24,7 +24,7 @@ A lightweight, automated Visual Novel patch manager designed to streamline patch
   - Scan local directories or SMB network storage for patches.
   - Recursive search automatically pairs patch files/archives with your installed games.
   - The first `patch.json` for a Steam app id is kept. A later `patch.json`, RPA folder, engine payload, or archive does not replace it. Auto-detected names must match the normalized title, including part numbers. A partial title does not match.
-  - Supports standard archive formats (`.zip`, `.rar`, `.7z`, `.tar`, `.tar.gz`, etc.).
+  - Supports standard archive formats (`.zip`, `.rar`, `.7z`, `.tar`, `.tar.gz`, etc.). `7z` listings stop after 5 minutes and extracts after 15. An archive, or the tree it unpacks, is refused when it has more than 100,000 files or more than 32 GiB.
 
 - **⚙️ Multi-Mode Patch Installer**
   - Direct file extraction & replacement for data/archive patches.
@@ -36,7 +36,8 @@ A lightweight, automated Visual Novel patch manager designed to streamline patch
   - Restore builds a checked tree beside the install and swaps it in only after the staged hashes match.
   - Keeps live saves: any path under `save`, `saves`, or `savedata`, and any `*.save` file, is copied from the running install and is left in place across rollback. A content directory whose name is `save` or `saves` is kept as well.
   - A failed copy, archive, or Inno action leaves the live install unchanged. A Proton or Wine installer is not confined and can write anywhere the user can write. Those outside writes stay if the swap is aborted.
-  - Stopping the app while it is still staging can leave a `.vnpm-stage-*` directory beside the install.
+  - Stopping the app while it is still staging can leave a `.vnpm-stage-*` directory beside the install. The next apply removes a leftover stage for that install. A stage left by a stopped restore remains until then.
+  - A successful apply records the patch source path, the action list, and a sha256 of each source file in `.patch_applied.json`. An older tracking file, with none of those fields, still marks the install patched. A matching file size does not, and neither does `ReadMe-Install Instruction.txt`. Engine signature files such as `patch.rpa`, `adult.xp3`, and `patch.noa` still do.
   - Can ask Steam to validate the game's files when a local restore is not enough.
 
 - **🎯 Non-Steam Shortcuts**
@@ -91,7 +92,7 @@ cd Visual-Novel-Patch-Manager
 
 `./start.sh` creates a repository-local `.venv`, installs `requirements.txt`, and forwards any extra arguments to the app (for example `./start.sh --list`). It does not install pytest.
 
-The installer puts `7z` and `innoextract` in `~/.local/share/vnpm/bin`. Settings, including an SMB password, are stored in `~/.config/vnpatchmanager/config.json` with mode `0600`. When the installed launcher has no terminal, it appends to `~/.local/share/vnpm/vnpm.log` and moves that file to `vnpm.log.1` once it is larger than 1 MiB. The desktop window names that log in the footer when its own output is not a terminal.
+The installer puts `7z` and `innoextract` in `~/.local/share/vnpm/bin`. Settings, including an SMB password, are stored in `~/.config/vnpatchmanager/config.json` with mode `0600`. A save writes a temporary file in that directory, fsyncs it, and replaces `config.json`, so a crash mid-save leaves the previous settings. When the installed launcher has no terminal, it appends to `~/.local/share/vnpm/vnpm.log` and moves that file to `vnpm.log.1` once it is larger than 1 MiB. The desktop window names that log in the footer when its own output is not a terminal.
 
 ---
 

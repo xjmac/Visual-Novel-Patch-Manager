@@ -20,6 +20,10 @@ class BackupManager:
     _SAVE_DIR_NAMES = frozenset({"save", "saves", "savedata"})
     _OLD_SUFFIX = ".vnpm-old"
     _STAGE_PREFIX = ".vnpm-stage-"
+    _BACKUP_PROGRESS_INTERVAL = 100
+    # Archives and the trees they unpack. A restored game backup is not capped.
+    MAX_BOUND_FILES = 100_000
+    MAX_BOUND_BYTES = 32 * 1024 ** 3
 
     @staticmethod
     def is_protected_save_path(relative_path: Union[str, Path]) -> bool:
@@ -53,6 +57,38 @@ class BackupManager:
             os.replace(old, install_dir)
         elif old.exists() and install_dir.exists():
             shutil.rmtree(old, ignore_errors=True)
+
+    @staticmethod
+    def sweep_abandoned_stages(install_dir: Union[str, Path]) -> None:
+        """Delete leftover ``.{install}.vnpm-stage-*`` siblings of this install.
+
+        A symlink is unlinked and not followed. ``.vnpm-old`` is left for
+        ``recover_interrupted_swap``. Other installs in the same parent stay.
+        """
+        install_dir = Path(install_dir)
+        parent = install_dir.parent
+        prefix = f".{install_dir.name}{BackupManager._STAGE_PREFIX}"
+        try:
+            children = list(parent.iterdir())
+        except OSError as exc:
+            logger.warning("Cannot list staging siblings of %s: %s", install_dir.name, exc)
+            return
+        for child in children:
+            if not child.name.startswith(prefix):
+                continue
+            try:
+                if child.is_symlink():
+                    child.unlink()
+                elif child.is_dir():
+                    shutil.rmtree(child)
+                elif child.exists():
+                    child.unlink()
+                else:
+                    continue
+            except OSError as exc:
+                logger.warning("Failed to remove abandoned stage %s: %s", child.name, exc)
+                continue
+            logger.info("Removed abandoned stage %s", child.name)
 
     @staticmethod
     def make_staging_dir(install_dir: Union[str, Path]) -> Path:
@@ -267,6 +303,7 @@ class BackupManager:
         files_backup_dir = backup_dir / "files"
         files_backup_dir.mkdir(parents=True, exist_ok=True)
 
+        logger.info("Creating backup for %s in %s", game_name, backup_dir.name)
         if log_callback:
             log_callback(f"Creating backup for {game_name} in {backup_dir.name}...")
 
@@ -325,6 +362,11 @@ class BackupManager:
                     "sha256": sha256_hash,
                     "size": file_size
                 }
+                copied = len(manifest_data["files"])
+                if copied % BackupManager._BACKUP_PROGRESS_INTERVAL == 0:
+                    logger.info("Backup progress for %s: %s files", game_name, copied)
+                    if log_callback:
+                        log_callback(f"Backup progress for {game_name}: {copied} files")
 
         if detected_collisions:
             manifest_data["is_clean_original"] = False
@@ -336,8 +378,10 @@ class BackupManager:
         with open(manifest_file, "w") as f:
             json.dump(manifest_data, f, indent=4)
 
+        file_count = len(manifest_data["files"])
+        logger.info("Backup complete for %s: %s files", game_name, file_count)
         if log_callback:
-            log_callback(f"Backup complete: {len(manifest_data['files'])} files cataloged.")
+            log_callback(f"Backup complete: {file_count} files cataloged.")
 
         return backup_dir
 

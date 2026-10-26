@@ -1124,6 +1124,28 @@ def test_set_patch_folder_merges_config(tmp_path, monkeypatch):
     assert saved["smb_server"] == "nas"
     assert saved["local_path"] == str(folder)
     assert cfg.stat().st_mode & 0o777 == 0o600
+    assert not cfg.with_name("config.json.vnpm-partial").exists()
+
+
+def test_set_patch_folder_keeps_config_when_replace_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("DECKY_USER_HOME", str(tmp_path))
+    cfg = tmp_path / ".config" / "vnpatchmanager" / "config.json"
+    cfg.parent.mkdir(parents=True)
+    original = json.dumps({"smb_server": "nas", "local_path": ""})
+    cfg.write_text(original)
+    module = _load_decky_plugin()
+    plugin = module.Plugin()
+    folder = tmp_path / "patches"
+
+    def boom(*_args, **_kwargs):
+        raise OSError("torn")
+
+    monkeypatch.setattr(module.os, "replace", boom)
+    result = asyncio.run(plugin.set_patch_folder(str(folder)))
+    assert result["success"] is False
+    assert result["error"] == "torn"
+    assert cfg.read_text() == original
+    assert not cfg.with_name("config.json.vnpm-partial").exists()
 
 
 def test_scan_games_reloads_local_path(temp_config_dir, tmp_path):

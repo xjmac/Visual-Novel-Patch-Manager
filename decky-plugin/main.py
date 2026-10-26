@@ -310,11 +310,31 @@ class Plugin:
             if isinstance(loaded, dict):
                 data = loaded
         data["local_path"] = folder
-        fd = os.open(cfg_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=4)
-            handle.write("\n")
+        partial = cfg_path.with_name(cfg_path.name + ".vnpm-partial")
+        fd = None
+        try:
+            fd = os.open(partial, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = None
+                json.dump(data, handle, indent=4)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(partial, cfg_path)
+        except OSError as exc:
+            return _failure(str(exc))
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if partial.exists():
+                try:
+                    partial.unlink()
+                except OSError:
+                    pass
         return {"success": True, "local_path": folder}
 
     async def get_status(self) -> Dict[str, Any]:

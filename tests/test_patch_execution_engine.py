@@ -42,12 +42,17 @@ def test_get_patch_status(tmp_path):
     assert PatchExecutionEngine.get_patch_status(game_dir)
     (game_dir / "patch1.noa").unlink()
 
-    # 5. BGI ReadMe
+    # 5. BGI ReadMe is not proof of a patch
     (game_dir / "ReadMe-Install Instruction.txt").write_text("patch")
-    assert PatchExecutionEngine.get_patch_status(game_dir)
+    assert not PatchExecutionEngine.get_patch_status(game_dir)
     (game_dir / "ReadMe-Install Instruction.txt").unlink()
 
-    # 6. Status check via patch_data actions
+    # 6. An older tracking file without source hashes still counts
+    tracking_file.write_text('{"status": "success", "actions_applied": 1}')
+    assert PatchExecutionEngine.get_patch_status(game_dir)
+    tracking_file.unlink()
+
+    # 7. A same-size installed file is not proof
     patch_dir = tmp_path / "PatchSource"
     patch_dir.mkdir()
     (patch_dir / "patch_file.bin").write_bytes(b"data")
@@ -56,7 +61,7 @@ def test_get_patch_status(tmp_path):
         "patch_source_dir": str(patch_dir),
         "actions": [{"type": "copy_file", "source": "patch_file.bin", "destination": "{game_dir}/"}]
     }
-    assert PatchExecutionEngine.get_patch_status(game_dir, patch_data=patch_data)
+    assert not PatchExecutionEngine.get_patch_status(game_dir, patch_data=patch_data)
 
 
 def test_get_patch_status_zip_archive(tmp_path):
@@ -80,9 +85,9 @@ def test_get_patch_status_zip_archive(tmp_path):
     # Not installed yet -> False
     assert not PatchExecutionEngine.get_patch_status(game_dir, patch_data=patch_data)
 
-    # Installed in game dir with matching size -> True
+    # Installed in game dir with matching size is not proof
     (game_dir / "patch_content.dat").write_bytes(b"18plus_data")
-    assert PatchExecutionEngine.get_patch_status(game_dir, patch_data=patch_data)
+    assert not PatchExecutionEngine.get_patch_status(game_dir, patch_data=patch_data)
 
 
 def test_get_patch_status_copy_directory(tmp_path):
@@ -103,9 +108,9 @@ def test_get_patch_status_copy_directory(tmp_path):
     # Not installed -> False
     assert not PatchExecutionEngine.get_patch_status(game_dir, patch_data=patch_data)
 
-    # Installed -> True
+    # A directory copy with a matching file is not proof
     (game_dir / "update.xp3").write_bytes(b"xp3_data")
-    assert PatchExecutionEngine.get_patch_status(game_dir, patch_data=patch_data)
+    assert not PatchExecutionEngine.get_patch_status(game_dir, patch_data=patch_data)
 
 
 def test_get_patch_status_artemis_and_kirikiri_signatures(tmp_path):
@@ -194,6 +199,14 @@ def test_apply_patch_copy_file_and_dir_local(temp_config_dir, mock_steam_structu
     assert meta["status"] == "success"
     assert meta["actions_applied"] == 2
     assert meta["proton_action_ran"] is False
+    assert meta["source_path"] == str(mock_patch_repo["patch1_dir"])
+    assert meta["actions"] == patch_data["actions"]
+    source_root = mock_patch_repo["patch1_dir"]
+    expected_files = {}
+    for path in source_root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            expected_files[path.relative_to(source_root).as_posix()] = BackupManager.compute_sha256(path)
+    assert meta["source_files"] == expected_files
 
     # Verify backup was automatically created in .backup
     assert BackupManager.has_backup(game_path)
@@ -965,7 +978,7 @@ def test_apply_patch_archive_tools_and_fallbacks(temp_config_dir, tmp_path):
 
     with _empty_tool_bin(tmp_path), \
          patch("shutil.which", return_value="/usr/bin/7z"), \
-         patch("subprocess.run", side_effect=list_then_extract("l", "Path = patch.dat\n")) as mock_run:
+         patch("subprocess.run", side_effect=list_then_extract("l", "Path = patch.dat\nSize = 9\n")) as mock_run:
         PatchExecutionEngine.apply_patch(game_data, patch_7z, cm, lambda m: None)
         assert [call.args[0][1] for call in mock_run.call_args_list] == ["l", "x"]
 
@@ -998,7 +1011,7 @@ def test_apply_patch_archive_tools_and_fallbacks(temp_config_dir, tmp_path):
     # 5. .rar extraction with 7z
     with _empty_tool_bin(tmp_path), \
          patch("shutil.which", side_effect=lambda x: "/usr/bin/7z" if x == "7z" else None), \
-         patch("subprocess.run", side_effect=list_then_extract("l", "Path = patch.dat\n")) as mock_run:
+         patch("subprocess.run", side_effect=list_then_extract("l", "Path = patch.dat\nSize = 9\n")) as mock_run:
         PatchExecutionEngine.apply_patch(game_data, patch_rar, cm, lambda m: None)
         assert [call.args[0][1] for call in mock_run.call_args_list] == ["l", "x"]
 
@@ -1073,7 +1086,7 @@ def test_archive_tools_prefer_vnpm_bin(temp_config_dir, tmp_path, monkeypatch):
     def runner(cmd, *args, **kwargs):
         seen.append(list(cmd))
         if len(cmd) > 1 and cmd[1] == "l":
-            return MagicMock(returncode=0, stdout="Path = patch.dat\n", stderr="")
+            return MagicMock(returncode=0, stdout="Path = patch.dat\nSize = 9\n", stderr="")
         if len(cmd) > 1 and cmd[1] == "-s":
             extract_tmp = Path(cmd[3])
             extract_tmp.mkdir(parents=True, exist_ok=True)
@@ -1305,7 +1318,7 @@ def test_get_patch_status_replacement_rpa_size_verification(tmp_path):
         "patch_source_dir": str(patch_dir)
     }
 
-    # 1. Unpatched: stock file size (1000) does not match patch size (5000)
+    # A same-size assets.rpa from a directory copy is not proof, before or after.
     status_unpatched = PatchExecutionEngine.get_patch_status(
         game_dir,
         patch_data=patch_manifest,
@@ -1313,14 +1326,13 @@ def test_get_patch_status_replacement_rpa_size_verification(tmp_path):
     )
     assert status_unpatched is False
 
-    # 2. Patched: write patch file into game
     stock_rpa.write_bytes(b"B" * 5000)
     status_patched = PatchExecutionEngine.get_patch_status(
         game_dir,
         patch_data=patch_manifest,
         vn_info={"has_18plus_en_patch": True, "is_vn": True}
     )
-    assert status_patched is True
+    assert status_patched is False
 
 
 def test_validate_extracted_tree_valid(tmp_path):
@@ -1391,7 +1403,7 @@ def test_extract_archive_traversal_protection(tmp_path):
 
     def mock_7z_run(cmd, *args, **kwargs):
         if len(cmd) > 1 and cmd[1] == "l":
-            return MagicMock(returncode=0, stdout="Path = escaped_link\n", stderr="")
+            return MagicMock(returncode=0, stdout="Path = escaped_link\nSize = 9\n", stderr="")
         for arg in cmd:
             if isinstance(arg, str) and arg.startswith("-o"):
                 extract_tmp = Path(arg[2:])
@@ -2071,7 +2083,7 @@ def test_apply_patch_7z_deletes_cache_file_written_through_symlink(temp_config_d
     def plant(outside):
         def runner(cmd, *args, **kwargs):
             if len(cmd) > 1 and cmd[1] == "l":
-                return MagicMock(returncode=0, stdout="Path = looks_safe\n", stderr="")
+                return MagicMock(returncode=0, stdout="Path = looks_safe\nSize = 5\n", stderr="")
             for arg in cmd:
                 if isinstance(arg, str) and arg.startswith("-o"):
                     extract_tmp = Path(arg[2:])
@@ -2437,7 +2449,7 @@ def test_parse_7z_records_skips_junk_and_empty_paths(tmp_path):
     extract = tmp_path / "extract"
     extract.mkdir()
     PatchExecutionEngine._reject_7z_records(
-        [{"Path": ""}, {"Path": archive.name}, {"Path": "game.exe"}],
+        [{"Path": ""}, {"Path": archive.name}, {"Path": "game.exe", "Size": "1"}],
         archive,
         extract,
     )
@@ -2602,7 +2614,7 @@ def test_get_patch_status_archive_and_copy_edges(tmp_path):
             {"type": "extract_archive", "source": "patch.zip", "destination": "{game_dir}/"},
         ],
     }
-    assert PatchExecutionEngine.get_patch_status(game, matched) is True
+    assert PatchExecutionEngine.get_patch_status(game, matched) is False
 
     copied = {
         "patch_source_dir": str(patch_src),
@@ -2610,19 +2622,27 @@ def test_get_patch_status_archive_and_copy_edges(tmp_path):
     }
     assert PatchExecutionEngine.get_patch_status(game, copied) is True
 
-    real_stat = Path.stat
-
-    def stat(self, *args, **kwargs):
-        if self.name == "payload.bin":
-            raise OSError("busy")
-        return real_stat(self, *args, **kwargs)
-
     sized = {
         "patch_source_dir": str(patch_src),
         "actions": [{"type": "copy_file", "source": "payload.bin", "destination": "{game_dir}/"}],
     }
-    with patch.object(Path, "stat", stat):
-        assert PatchExecutionEngine.get_patch_status(game, sized) is False
+    assert PatchExecutionEngine.get_patch_status(game, sized) is False
+
+    (game / "assets.rpa").write_bytes(b"stock")
+    stock = {
+        "patch_source_dir": str(patch_src),
+        "actions": [{"type": "copy_file", "source": "assets.rpa", "destination": "{game_dir}/"}],
+    }
+    assert PatchExecutionEngine.get_patch_status(game, stock) is False
+
+    game_sub = game / "game"
+    game_sub.mkdir()
+    (game_sub / "extra.rpa").write_bytes(b"extra")
+    extra = {
+        "patch_source_dir": str(patch_src),
+        "actions": [{"type": "copy_file", "source": "extra.rpa", "destination": "{game_dir}/"}],
+    }
+    assert PatchExecutionEngine.get_patch_status(game, extra) is True
 
 
 def test_apply_patch_innoextract_missing_source_names_the_folder(temp_config_dir, tmp_path):
@@ -2757,4 +2777,340 @@ def test_restore_via_steam_removes_archive_members_and_an_added_directory(tmp_pa
     assert not (game_dir / "from_zip.rpa").exists()
     assert not (game_dir / "from_tar.rpa").exists()
     assert os.listdir(game_dir)  # the install itself was not removed
+
+
+def test_patch_applied_round_trips_source_hash_and_actions(temp_config_dir, tmp_path):
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path)
+    nested = source_dir / "data"
+    nested.mkdir()
+    (nested / "extra.bin").write_bytes(b"extra")
+    actions = [
+        {"type": "copy_file", "source": "payload.bin", "destination": "{game_dir}/payload.bin"},
+    ]
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": actions,
+    }
+    assert PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None) is True
+    meta = json.loads((game_dir / ".patch_applied.json").read_text())
+    assert meta["source_path"] == str(source_dir)
+    assert meta["actions"] == actions
+    assert meta["actions_applied"] == 1
+    assert meta["proton_action_ran"] is False
+    assert meta["source_files"] == {
+        "payload.bin": BackupManager.compute_sha256(source_dir / "payload.bin"),
+        "data/extra.bin": BackupManager.compute_sha256(nested / "extra.bin"),
+    }
+
+
+def test_hash_source_files_skips_symlinks(tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "payload.bin").write_bytes(b"payload")
+    (root / "skip.lnk").symlink_to(root / "payload.bin")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "hidden.bin").write_bytes(b"hidden")
+    (root / "linked").symlink_to(outside, target_is_directory=True)
+    hashed = PatchExecutionEngine._hash_source_files(root)
+    assert hashed == {"payload.bin": BackupManager.compute_sha256(root / "payload.bin")}
+
+
+def test_apply_patch_sweeps_abandoned_stages(temp_config_dir, tmp_path):
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path)
+    dead = game_dir.parent / f".{game_dir.name}.vnpm-stage-dead"
+    dead.mkdir()
+    (dead / "leftover.txt").write_text("old")
+    stray = game_dir.parent / f".{game_dir.name}.vnpm-stage-file"
+    stray.write_text("stray")
+    other = game_dir.parent / ".OtherGame.vnpm-stage-keep"
+    other.mkdir()
+    (other / "keep.txt").write_text("keep")
+    outside = tmp_path / "outside-stage"
+    outside.mkdir()
+    (outside / "marker.txt").write_text("safe")
+    link = game_dir.parent / f".{game_dir.name}.vnpm-stage-link"
+    link.symlink_to(outside, target_is_directory=True)
+    old = game_dir.parent / f".{game_dir.name}.vnpm-old"
+    old.mkdir()
+    (old / "previous.txt").write_text("previous")
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": [{"type": "copy_file", "source": "payload.bin", "destination": "{game_dir}/payload.bin"}],
+    }
+    assert PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None) is True
+    assert not dead.exists()
+    assert not stray.exists()
+    assert not link.exists()
+    assert (outside / "marker.txt").read_text() == "safe"
+    assert (other / "keep.txt").read_text() == "keep"
+    assert not old.exists()
+    assert (game_dir / "payload.bin").read_bytes() == b"payload"
+    assert (game_dir / "keep.txt").read_text() == "untouched"
+
+
+def _fake_zip(infos):
+    class _Zip:
+        def infolist(self):
+            return infos
+
+        def read(self, info):
+            raise AssertionError("archive bytes were read")
+
+    return _Zip()
+
+
+def _zip_info(name, size, directory=False):
+    class _Info:
+        def __init__(self):
+            self.filename = name
+            self.file_size = size
+            self.external_attr = 0
+
+        def is_dir(self):
+            return directory
+
+    return _Info()
+
+
+def test_safe_extract_zip_refuses_declared_bounds_before_read(tmp_path):
+    from vnpatchmanager.exceptions import PatchExtractionError
+
+    extract = tmp_path / "out"
+    extract.mkdir()
+    huge = _fake_zip([_zip_info("big.bin", BackupManager.MAX_BOUND_BYTES + 1)])
+    with pytest.raises(PatchExtractionError, match="bytes"):
+        PatchExecutionEngine._safe_extract_zip(huge, extract)
+    assert not (extract / "big.bin").exists()
+
+    many = _fake_zip([_zip_info("a.bin", 1), _zip_info("b.bin", 1)])
+    with patch.object(BackupManager, "MAX_BOUND_FILES", 1):
+        with pytest.raises(PatchExtractionError, match="files"):
+            PatchExecutionEngine._safe_extract_zip(many, extract)
+
+
+def test_safe_extract_tar_refuses_declared_bounds_before_extract(tmp_path):
+    from vnpatchmanager.exceptions import PatchExtractionError
+
+    class _Member:
+        def __init__(self, name, size, kind="file"):
+            self.name = name
+            self.size = size
+            self.kind = kind
+
+        def isfile(self):
+            return self.kind == "file"
+
+        def isdir(self):
+            return self.kind == "dir"
+
+        def issym(self):
+            return False
+
+        def islnk(self):
+            return False
+
+    class _Tar:
+        def __init__(self, members):
+            self.members = members
+            self.extracted = False
+
+        def getmembers(self):
+            return self.members
+
+        def extractall(self, *args, **kwargs):
+            self.extracted = True
+
+    extract = tmp_path / "out"
+    extract.mkdir()
+    huge = _Tar([_Member("big.bin", BackupManager.MAX_BOUND_BYTES + 1)])
+    with pytest.raises(PatchExtractionError, match="bytes"):
+        PatchExecutionEngine._safe_extract_tar(huge, extract)
+    assert huge.extracted is False
+
+    many = _Tar([_Member("a.bin", 1), _Member("dir", 0, "dir"), _Member("b.bin", 1)])
+    with patch.object(BackupManager, "MAX_BOUND_FILES", 1):
+        with pytest.raises(PatchExtractionError, match="files"):
+            PatchExecutionEngine._safe_extract_tar(many, extract)
+    assert many.extracted is False
+
+
+def test_reject_7z_records_requires_size_and_bounds(tmp_path):
+    from vnpatchmanager.exceptions import PatchExtractionError
+
+    archive = tmp_path / "patch.7z"
+    extract = tmp_path / "out"
+    extract.mkdir()
+    with pytest.raises(PatchExtractionError, match="no declared size"):
+        PatchExecutionEngine._reject_7z_records([{"Path": "patch.dat"}], archive, extract)
+    with pytest.raises(PatchExtractionError, match="no declared size"):
+        PatchExecutionEngine._reject_7z_records([{"Path": "patch.dat", "Size": "-1"}], archive, extract)
+    with pytest.raises(PatchExtractionError, match="bytes"):
+        PatchExecutionEngine._reject_7z_records(
+            [{"Path": "patch.dat", "Size": str(BackupManager.MAX_BOUND_BYTES + 1)}],
+            archive,
+            extract,
+        )
+    with patch.object(BackupManager, "MAX_BOUND_FILES", 1):
+        with pytest.raises(PatchExtractionError, match="files"):
+            PatchExecutionEngine._reject_7z_records(
+                [{"Path": "a.txt", "Size": "1"}, {"Path": "b.txt", "Size": "1"}],
+                archive,
+                extract,
+            )
+    PatchExecutionEngine._reject_7z_records(
+        [
+            {"Path": "data", "Folder": "+"},
+            {"Path": "nested", "Attributes": "drwxr-xr-x"},
+            {"Path": "pack\\"},
+            {"Path": "data/patch.dat", "Size": "4"},
+        ],
+        archive,
+        extract,
+    )
+
+
+def test_apply_patch_7z_listing_and_extract_time_out(temp_config_dir, tmp_path):
+    import subprocess
+    from vnpatchmanager.exceptions import PatchExtractionError
+
+    def list_times_out(cmd, *args, **kwargs):
+        assert kwargs.get("timeout") == PatchExecutionEngine._SEVEN_ZIP_LIST_TIMEOUT
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path, source_name="patch.7z")
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": [{"type": "extract_archive", "source": "patch.7z", "destination": "{game_dir}/"}],
+    }
+    with _empty_tool_bin(tmp_path), \
+         patch("shutil.which", return_value="/usr/bin/7z"), \
+         patch("subprocess.run", side_effect=list_times_out):
+        with pytest.raises(PatchExtractionError, match="7z timed out after 5 minutes"):
+            PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+    _assert_live_tree_untouched(game_dir)
+
+    seen = []
+
+    def extract_times_out(cmd, *args, **kwargs):
+        seen.append((cmd[1], kwargs.get("timeout")))
+        if cmd[1] == "l":
+            return MagicMock(returncode=0, stdout="Path = patch.dat\nSize = 4\n", stderr="")
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+    with _empty_tool_bin(tmp_path), \
+         patch("shutil.which", return_value="/usr/bin/7z"), \
+         patch("subprocess.run", side_effect=extract_times_out):
+        with pytest.raises(PatchExtractionError, match="7z timed out after 15 minutes"):
+            PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+    assert seen == [("l", 300), ("x", 900)]
+    _assert_live_tree_untouched(game_dir)
+
+
+def test_apply_patch_7z_refuses_oversize_listing_before_extract(temp_config_dir, tmp_path):
+    from vnpatchmanager.exceptions import PatchExtractionError
+
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path, source_name="patch.7z")
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": [{"type": "extract_archive", "source": "patch.7z", "destination": "{game_dir}/"}],
+    }
+    extract_calls = []
+
+    def runner(cmd, *args, **kwargs):
+        if len(cmd) > 1 and cmd[1] == "x":
+            extract_calls.append(cmd)
+            return MagicMock(returncode=0, stdout="", stderr="")
+        if len(cmd) > 1 and cmd[1] == "l":
+            return MagicMock(returncode=0, stdout="Path = patch.dat\n", stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with _empty_tool_bin(tmp_path), \
+         patch("shutil.which", return_value="/usr/bin/7z"), \
+         patch("subprocess.run", side_effect=runner):
+        with pytest.raises(PatchExtractionError, match="no declared size"):
+            PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+    assert extract_calls == []
+    _assert_live_tree_untouched(game_dir)
+
+    extract_calls.clear()
+
+    def huge(cmd, *args, **kwargs):
+        if len(cmd) > 1 and cmd[1] == "x":
+            extract_calls.append(cmd)
+        if len(cmd) > 1 and cmd[1] == "l":
+            size = BackupManager.MAX_BOUND_BYTES + 1
+            return MagicMock(returncode=0, stdout=f"Path = patch.dat\nSize = {size}\n", stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with _empty_tool_bin(tmp_path), \
+         patch("shutil.which", return_value="/usr/bin/7z"), \
+         patch("subprocess.run", side_effect=huge):
+        with pytest.raises(PatchExtractionError, match="bytes"):
+            PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+    assert extract_calls == []
+    _assert_live_tree_untouched(game_dir)
+
+
+def test_reject_unpacked_tree_bounds(tmp_path):
+    from vnpatchmanager.exceptions import PatchExtractionError
+
+    extract = tmp_path / "out"
+    extract.mkdir()
+    (extract / "a.bin").write_bytes(b"abcd")
+    (extract / "b.bin").write_bytes(b"ef")
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"x" * 50)
+    (extract / "link.bin").symlink_to(outside)
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / "hidden.bin").write_bytes(b"y" * 50)
+    (extract / "linked").symlink_to(linked, target_is_directory=True)
+
+    with patch.object(BackupManager, "MAX_BOUND_BYTES", 3):
+        with pytest.raises(PatchExtractionError, match="bytes"):
+            PatchExecutionEngine._reject_unpacked_tree(extract)
+    with patch.object(BackupManager, "MAX_BOUND_FILES", 1):
+        with pytest.raises(PatchExtractionError, match="files"):
+            PatchExecutionEngine._reject_unpacked_tree(extract)
+    with patch.object(BackupManager, "MAX_BOUND_BYTES", 10):
+        PatchExecutionEngine._reject_unpacked_tree(extract)
+
+    real_stat = Path.stat
+
+    def busy(self, *args, **kwargs):
+        if self.name == "a.bin":
+            raise OSError("busy")
+        return real_stat(self, *args, **kwargs)
+
+    with patch.object(Path, "stat", busy):
+        with pytest.raises(PatchExtractionError, match="Cannot measure"):
+            PatchExecutionEngine._reject_unpacked_tree(extract)
+
+
+def test_apply_patch_refuses_unpacked_tree_before_merge(temp_config_dir, tmp_path):
+    import zipfile
+    from vnpatchmanager.exceptions import PatchExtractionError
+
+    cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path, source_name="patch.zip")
+    with zipfile.ZipFile(source_dir / "patch.zip", "w") as archive:
+        archive.writestr("added.bin", b"added")
+    patch_data = {
+        "steam_app_id": 900001,
+        "patch_source_dir": str(source_dir),
+        "actions": [{"type": "extract_archive", "source": "patch.zip", "destination": "{game_dir}/"}],
+    }
+
+    def boom(extract_dir):
+        raise PatchExtractionError("unpacked tree over the limit of 1")
+
+    with patch.object(PatchExecutionEngine, "_reject_unpacked_tree", side_effect=boom):
+        with pytest.raises(PatchExtractionError, match="unpacked tree"):
+            PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+    _assert_live_tree_untouched(game_dir)
+    assert not (game_dir / "added.bin").exists()
 

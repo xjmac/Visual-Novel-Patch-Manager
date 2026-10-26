@@ -2,5 +2,8 @@
 
 ## Unreleased
 
+- `7z` listings stop after 5 minutes and extracts after 15. An archive or unpacked tree over 100,000 files or 32 GiB is refused. The next apply removes a leftover `.vnpm-stage-*` directory beside that install. Backup creation logs its progress and the final file count.
+- `.patch_applied.json` records the patch source path, the action list, and a sha256 of each source file. An older tracking file still marks the install patched. A matching file size and `ReadMe-Install Instruction.txt` do not.
+- `config.json` is replaced through a temporary file. A crash mid-save leaves the previous settings. The file stays mode `0600`.
 - Proton patch actions refuse a missing or relative Steam library path before the installer starts. The prefix is `<library>/steamapps/compatdata/<app id>`. A successful apply records `proton_action_ran` in `.patch_applied.json`.
 - Docs now cover the full `.backup` copy inside the install, content directories named `save` or `saves`, Proton writes outside the install, leftover `.vnpm-stage-*` directories, `vnpm.log`, `config.json` mode `0600`, and `~/.local/share/vnpm/bin`.
