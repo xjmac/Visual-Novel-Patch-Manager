@@ -883,22 +883,16 @@ class PatchExecutionEngine:
 
             PatchExecutionEngine._require_live_unchanged(install_dir, live_baseline)
 
-            # Backup the still-pristine live tree into the staging directory, then swap.
-            if BackupManager.has_backup(install_dir):
-                BackupManager._clone_tree(
-                    install_dir / BackupManager.BACKUP_DIR_NAME,
-                    stage_root / BackupManager.BACKUP_DIR_NAME,
-                )
-            else:
-                log_callback("Creating backup of original game files and computing SHA256 checksums...")
-                BackupManager.create_backup(
-                    install_dir,
-                    app_id,
-                    game_data['name'],
-                    patch_source_dir=source_dir,
-                    log_callback=log_callback,
-                    backup_parent=stage_root,
-                )
+            # A patch action may have written .backup into the stage. Replace that
+            # tree from the live backup, or create the backup only after it is gone.
+            BackupManager.replace_stage_backup(
+                stage_root,
+                install_dir,
+                app_id,
+                game_data['name'],
+                patch_source_dir=source_dir,
+                log_callback=log_callback,
+            )
             PatchExecutionEngine._require_live_unchanged(install_dir, live_baseline)
 
             tracking_file = stage_root / ".patch_applied.json"

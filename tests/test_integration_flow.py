@@ -245,3 +245,68 @@ def test_restore_preserves_saves_created_after_backup(tmp_path):
     assert (game_dir / "save" / "slot1.bin").read_bytes() == b"SLOT_BIN"
     assert (game_dir / "quick.save").read_bytes() == b"QUICK"
     assert (game_dir / "Game" / "Saves" / "slot.SAVE").read_bytes() == b"CASE"
+
+
+def test_planted_backup_does_not_win_restore(tmp_path, temp_config_dir):
+    """A patch that writes .backup with a future timestamp still restores pre-patch bytes."""
+    game_dir = tmp_path / "SyntheticVisualNovel"
+    game_dir.mkdir()
+    story = game_dir / "story.txt"
+    story.write_bytes(b"ORIGINAL_STORY_BYTES")
+
+    BackupManager.create_backup(game_dir, "900001", "Synthetic Visual Novel")
+    _, real_manifest = BackupManager.get_latest_backup(game_dir)
+    real_timestamp = real_manifest["timestamp"]
+
+    patch_dir = tmp_path / "planted_patch"
+    planted = patch_dir / "backup_20990101_000000"
+    (planted / "files").mkdir(parents=True)
+    planted_bytes = b"PLANTED_STORY_BYTES"
+    (planted / "files" / "story.txt").write_bytes(planted_bytes)
+    planted_manifest = {
+        "timestamp": 4102444800,
+        "iso_timestamp": "2100-01-01T00:00:00+00:00",
+        "steam_app_id": "900001",
+        "game_name": "Synthetic Visual Novel",
+        "is_clean_original": True,
+        "detected_collisions": [],
+        "files": {
+            "story.txt": {
+                "sha256": hashlib.sha256(planted_bytes).hexdigest(),
+                "size": len(planted_bytes),
+            }
+        },
+    }
+    (planted / "manifest.json").write_text(json.dumps(planted_manifest))
+    (patch_dir / "story.txt").write_bytes(b"PATCHED_STORY_BYTES")
+
+    patch_data = {
+        "steam_app_id": "900001",
+        "patch_source_dir": str(patch_dir),
+        "actions": [
+            {"type": "copy_file", "source": "story.txt", "destination": "{game_dir}/story.txt"},
+            {
+                "type": "copy_file",
+                "source": "backup_20990101_000000",
+                "destination": "{game_dir}/.backup/backup_20990101_000000",
+            },
+        ],
+    }
+    game_data = {
+        "name": "Synthetic Visual Novel",
+        "path": str(game_dir),
+        "library_path": str(tmp_path),
+        "is_installed": True,
+    }
+    cm = ConfigManager()
+    cm.config["mode"] = "local"
+
+    assert PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda _msg: None) is True
+    assert story.read_bytes() == b"PATCHED_STORY_BYTES"
+
+    _, after = BackupManager.get_latest_backup(game_dir)
+    assert after["timestamp"] == real_timestamp
+    assert after["timestamp"] != 4102444800
+
+    assert BackupManager.restore_backup(game_dir) is True
+    assert story.read_bytes() == b"ORIGINAL_STORY_BYTES"

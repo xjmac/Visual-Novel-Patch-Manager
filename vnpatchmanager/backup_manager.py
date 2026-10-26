@@ -342,6 +342,71 @@ class BackupManager:
         return backup_dir
 
     @staticmethod
+    def replace_stage_backup(
+        stage_root: Union[str, Path],
+        install_dir: Union[str, Path],
+        app_id: Union[str, int],
+        game_name: str,
+        patch_source_dir: Optional[Union[str, Path]] = None,
+        log_callback: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """Drop any ``.backup`` the patch wrote into the stage, then install the trusted one.
+
+        A symlink is unlinked and not followed, so a patch cannot aim ``.backup`` at
+        another directory and have it deleted. An existing live backup is cloned.
+        Otherwise a new backup of the still-unpatched live install is written here.
+        """
+        stage_root = Path(stage_root)
+        install_dir = Path(install_dir)
+        planted = stage_root / BackupManager.BACKUP_DIR_NAME
+        if planted.is_symlink():
+            planted.unlink()
+        elif planted.is_dir():
+            shutil.rmtree(planted)
+        elif planted.exists():
+            planted.unlink()
+
+        if BackupManager.has_backup(install_dir):
+            BackupManager._clone_tree(
+                install_dir / BackupManager.BACKUP_DIR_NAME,
+                stage_root / BackupManager.BACKUP_DIR_NAME,
+            )
+            return
+
+        if log_callback:
+            log_callback("Creating backup of original game files and computing SHA256 checksums...")
+        BackupManager.create_backup(
+            install_dir,
+            app_id,
+            game_name,
+            patch_source_dir=patch_source_dir,
+            log_callback=log_callback,
+            backup_parent=stage_root,
+        )
+
+    @staticmethod
+    def _manifest_destination(root: Path, relative: object) -> Path:
+        """Return ``relative`` under ``root``, or raise if it would leave ``root``.
+
+        Empty, absolute, drive-prefixed, and ``..`` paths are rejected before any
+        read or write. ``resolve`` also rejects a path that leaves through a symlink.
+        """
+        if not isinstance(relative, str) or not relative.strip():
+            raise BackupError("Backup manifest path is empty")
+        normalized = relative.replace("\\", "/").strip()
+        drive_prefix = len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":"
+        if normalized.startswith("/") or drive_prefix:
+            raise BackupError(f"Backup manifest path escapes the stage: {relative}")
+        parts = [part for part in normalized.split("/") if part not in ("", ".")]
+        if not parts or any(part == ".." for part in parts):
+            raise BackupError(f"Backup manifest path escapes the stage: {relative}")
+        dest = Path(root).joinpath(*parts)
+        root_resolved = Path(root).resolve()
+        if not dest.resolve().is_relative_to(root_resolved):
+            raise BackupError(f"Backup manifest path escapes the stage: {relative}")
+        return dest
+
+    @staticmethod
     def _overlay_live_saves(install_dir: Path, staging: Path) -> None:
         """Copy protected save files from the live install onto the staged tree."""
         if not install_dir.exists():
@@ -384,8 +449,9 @@ class BackupManager:
         manifest_files = manifest.get("files", {})
 
         # Read-only integrity check. Nothing in the live install is renamed yet.
+        # Reject a path before joining it, so a ``..`` entry is not hashed or written.
         for rel_path_str, meta in manifest_files.items():
-            backup_file = files_backup_dir / rel_path_str
+            backup_file = BackupManager._manifest_destination(files_backup_dir, rel_path_str)
             if not backup_file.exists():
                 raise BackupError(f"Corrupted backup: missing file '{rel_path_str}' in backup storage.")
             current_hash = BackupManager.compute_sha256(backup_file)
@@ -403,10 +469,11 @@ class BackupManager:
                 log_callback("Verifying restored file integrity...")
 
             for rel_path_str, meta in manifest_files.items():
+                staged_file = BackupManager._manifest_destination(staging, rel_path_str)
                 if BackupManager.is_protected_save_path(rel_path_str):
                     continue
-                staged_file = staging / rel_path_str
-                BackupManager._place_file(files_backup_dir / rel_path_str, staged_file)
+                backup_file = BackupManager._manifest_destination(files_backup_dir, rel_path_str)
+                BackupManager._place_file(backup_file, staged_file)
                 if not staged_file.exists():
                     raise BackupError(f"Rollback failed: restored file '{rel_path_str}' missing.")
                 restored_hash = BackupManager.compute_sha256(staged_file)

@@ -352,3 +352,88 @@ def test_has_clean_backup(tmp_path):
     BackupManager.create_backup(game_dir, "1001", "CleanGame")
     assert BackupManager.has_clean_backup(game_dir)
 
+
+def _plant_manifest(backup_dir: Path, relative: str) -> None:
+    manifest_path = backup_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["files"][relative] = {
+        "sha256": hashlib.sha256(b"planted").hexdigest(),
+        "size": len(b"planted"),
+    }
+    manifest_path.write_text(json.dumps(manifest))
+
+
+def test_restore_rejects_manifest_paths_that_leave_the_stage(tmp_path):
+    """A manifest path outside the stage raises before any write."""
+    outside = tmp_path / "outside.txt"
+    escapes = [
+        "../outside.txt",
+        "..\\outside.txt",
+        "files/../../outside.txt",
+        str(outside),
+        "",
+        "C:/outside.txt",
+    ]
+    for index, relative in enumerate(escapes):
+        game_dir = tmp_path / f"EscapeGame{index}"
+        game_dir.mkdir()
+        story = game_dir / "story.txt"
+        story.write_bytes(b"ORIGINAL")
+        backup_dir = BackupManager.create_backup(game_dir, "900001", "Synthetic Visual Novel")
+        _plant_manifest(backup_dir, relative)
+
+        with pytest.raises(BackupError, match="manifest path"):
+            BackupManager.restore_backup(game_dir)
+
+        assert not outside.exists()
+        assert story.read_bytes() == b"ORIGINAL"
+        assert not list(tmp_path.glob(f".{game_dir.name}.vnpm-old"))
+        assert not list(tmp_path.glob(f".{game_dir.name}.vnpm-stage-*"))
+
+
+def test_replace_stage_backup_unlinks_symlink_without_deleting_target(tmp_path):
+    install = tmp_path / "SyntheticVisualNovel"
+    install.mkdir()
+    (install / "story.txt").write_bytes(b"ORIGINAL")
+    BackupManager.create_backup(install, "900001", "Synthetic Visual Novel")
+
+    outside = tmp_path / "outside_backup"
+    outside.mkdir()
+    marker = outside / "keep.txt"
+    marker.write_text("keep")
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / ".backup").symlink_to(outside, target_is_directory=True)
+
+    BackupManager.replace_stage_backup(stage, install, "900001", "Synthetic Visual Novel")
+
+    assert marker.read_text() == "keep"
+    assert (stage / ".backup").is_dir()
+    assert not (stage / ".backup").is_symlink()
+    _, manifest = BackupManager.get_latest_backup(stage)
+    original_hash = hashlib.sha256(b"ORIGINAL").hexdigest()
+    assert manifest["files"]["story.txt"]["sha256"] == original_hash
+
+
+def test_replace_stage_backup_drops_planted_manifest_without_a_live_backup(tmp_path):
+    install = tmp_path / "SyntheticVisualNovel"
+    install.mkdir()
+    (install / "story.txt").write_bytes(b"ORIGINAL")
+
+    stage = tmp_path / "stage"
+    planted = stage / ".backup" / "backup_20990101_000000"
+    (planted / "files").mkdir(parents=True)
+    (planted / "files" / "story.txt").write_bytes(b"PLANTED")
+    planted_hash = hashlib.sha256(b"PLANTED").hexdigest()
+    (planted / "manifest.json").write_text(json.dumps({
+        "timestamp": 4102444800,
+        "files": {"story.txt": {"sha256": planted_hash, "size": len(b"PLANTED")}},
+    }))
+
+    BackupManager.replace_stage_backup(stage, install, "900001", "Synthetic Visual Novel")
+
+    _, manifest = BackupManager.get_latest_backup(stage)
+    assert manifest["timestamp"] != 4102444800
+    assert manifest["files"]["story.txt"]["sha256"] == hashlib.sha256(b"ORIGINAL").hexdigest()
+
