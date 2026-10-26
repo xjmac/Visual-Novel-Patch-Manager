@@ -161,6 +161,8 @@ def test_refresh_data_filtering(app_instance, mock_steam_structure, mock_patch_r
         "905555": {"is_vn": True, "vn_id": "v90555", "vn_title": "Synthetic Uninstalled VN", "has_18plus_en_patch": True},
         "907777": {"is_vn": True, "vn_id": "v90777", "vn_title": "Synthetic Passion", "has_18plus_en_patch": False}
     }
+    app_instance.vndb_scanner.bundled_db = mock_vndb_data
+    app_instance.vndb_scanner.cache = {}
     app_instance.vndb_scanner.get_cached_vns = MagicMock(return_value=mock_vndb_data)
     app_instance.vndb_scanner.check_app_ids = MagicMock(return_value=mock_vndb_data)
     app_instance.vndb_scanner.sync_vndb_snapshot = MagicMock(return_value=True)
@@ -177,16 +179,76 @@ def test_refresh_data_filtering(app_instance, mock_steam_structure, mock_patch_r
 
         filtered = app_instance._all_supported_games
 
-        # 900001, 900002 (in repo) and 905555 (18+ patch on VNDB, uninstalled) should be present
-        assert "900001" in filtered
-        assert "900002" in filtered
+        # 905555 is an uninstalled visual novel with an English 18+ patch.
         assert "905555" in filtered
         assert filtered["905555"]["name"] == "Synthetic Uninstalled VN"
 
-        # 907777 (VN without 18+ patch), 909999 (not VN), and 900003 (not installed) MUST NOT be present
+        # Local patches do not add a visual novel that lacks the English 18+ flag.
+        assert "900001" not in filtered
+        assert "900002" not in filtered
         assert "907777" not in filtered
         assert "909999" not in filtered
         assert "900003" not in filtered
+
+
+def test_refresh_data_matches_scan_games(app_instance, tmp_path):
+    """The desktop window and the daemon accept and reject the same app ids."""
+    games = {
+        "0": {"name": "Steam App #0", "path": "", "is_installed": False},
+        "900010": {"name": "Ordinary Game", "path": "", "is_installed": False},
+        "900077": {"name": "Steam App #900077", "path": "", "is_installed": False},
+        "900088": {
+            "name": "VN Patch Manager",
+            "path": str(tmp_path),
+            "is_installed": True,
+            "is_non_steam": True,
+        },
+        "900099": {
+            "name": "My Shortcut",
+            "path": str(tmp_path),
+            "is_installed": True,
+            "is_non_steam": True,
+        },
+        "900100": {
+            "name": "Synthetic Catalog Novel",
+            "path": str(tmp_path),
+            "is_installed": True,
+            "is_non_steam": True,
+        },
+    }
+    vndb = {
+        "900077": {
+            "is_vn": True,
+            "has_18plus_en_patch": True,
+            "vn_title": "Synthetic Catalog Novel",
+            "steam_title": "Synthetic Catalog Novel",
+        },
+        "900010": {"is_vn": False},
+    }
+    app_instance.steam_scanner.get_installed_games = MagicMock(return_value={})
+    app_instance.steam_scanner.get_owned_games = MagicMock(return_value=games)
+    app_instance.repo.refresh_patches = MagicMock()
+    app_instance.repo.available_patches = {
+        "900010": {"steam_app_id": "900010", "game_name": "Ordinary Game", "actions": []},
+    }
+    app_instance.vndb_scanner.bundled_db = vndb
+    app_instance.vndb_scanner.cache = {}
+    app_instance.vndb_scanner.sync_vndb_snapshot = MagicMock(return_value=False)
+    app_instance.vndb_scanner.check_app_ids = MagicMock(return_value={})
+    app_instance.cover_manager.download_cover = MagicMock(return_value=False)
+    app_instance.cover_manager.download_hero = MagicMock(return_value=False)
+    app_instance.config_manager.config["local_path"] = str(tmp_path)
+
+    def sync_thread(target, daemon=None):
+        target()
+        return MagicMock()
+
+    with patch("vnpatchmanager.gui.threading.Thread", side_effect=sync_thread):
+        app_instance.refresh_data()
+
+    desktop_ids = {str(aid) for aid in app_instance._all_supported_games}
+    daemon_ids = set(app_instance.service.scan_games())
+    assert desktop_ids == daemon_ids == {"900077", "900100"}
 
 
 def test_refresh_data_strictly_excludes_natively_adult_and_non_patch_games(app_instance, tmp_path):

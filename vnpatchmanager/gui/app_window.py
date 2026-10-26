@@ -24,12 +24,9 @@ from ..controller_manager import GamepadControllerManager
 from ..cover_art_manager import CoverArtManager
 from ..ipc_service import VNPMService
 from ..non_steam_manager import NonSteamManager
-from ..patch_repository import PatchRepository
-from ..steam_scanner import SteamScanner
 from ..steamgriddb_client import SteamGridDBClient
 from ..steamos_helper import SteamOSHelper
 from ..version import APP_NAME
-from ..vndb_scanner import VNDBScanner
 
 from .constants import (
     COLOR_BG_BLACK,
@@ -106,10 +103,10 @@ class VNPatchManagerApp(
         self.config_manager = ConfigManager()
         self.service = VNPMService(config_manager=self.config_manager)
         self._mutation_in_flight = False
-        self.steam_scanner = SteamScanner()
-        self.repo = PatchRepository(self.config_manager)
+        self.steam_scanner = self.service.steam_scanner
+        self.repo = self.service.repo
         self.cover_manager = CoverArtManager()
-        self.vndb_scanner = VNDBScanner()
+        self.vndb_scanner = self.service.vndb_scanner
         self.steamgriddb_client = SteamGridDBClient(
             api_key=self.config_manager.config.get("steamgriddb_api_key", "")
         )
@@ -562,60 +559,51 @@ class VNPatchManagerApp(
                 cached_vndb = self.vndb_scanner.get_cached_vns()
 
                 # Find un-cached AppIDs
-                uncached_ids = [aid for aid in all_games.keys() if aid not in cached_vndb]
+                uncached_ids = [
+                    aid for aid in all_games if aid not in cached_vndb and str(aid) not in cached_vndb
+                ]
                 if uncached_ids:
-                    fresh_vndb = self.vndb_scanner.check_app_ids(uncached_ids)
-                    cached_vndb.update(fresh_vndb)
+                    self.vndb_scanner.check_app_ids(uncached_ids)
 
-                # 4. Filter supported Visual Novels
+                # 4. Same short list as VNPMService.scan_games.
                 supported = {}
                 for app_id, game_data in all_games.items():
+                    app_key = str(app_id)
+                    if not app_key or app_key == "0":
+                        continue
                     is_non_steam = game_data.get("is_non_steam", False)
                     if not is_non_steam:
-                        game_data.setdefault("steam_app_id", str(app_id))
+                        game_data.setdefault("steam_app_id", app_key)
                     game_path = Path(game_data["path"]) if game_data.get("path") else None
                     if is_non_steam:
                         game_data["is_installed"] = bool(game_path and game_path.exists())
 
-                    vn_info = cached_vndb.get(app_id, {})
+                    vn_info = self.service._vn_info_for(app_key)
+                    patch_info = self.repo.available_patches.get(app_key)
+                    if not self.service._include_in_library(game_data, vn_info, patch_info):
+                        continue
 
-                    # If non-Steam, query VNDB metadata by title
+                    display_vn = vn_info
                     if is_non_steam and game_data.get("name"):
                         matched_meta = self.non_steam_manager.match_vn_metadata(game_data["name"])
                         if matched_meta.get("vndb_id"):
-                            matched_aid = matched_meta.get("matched_app_id")
-                            if matched_aid and matched_aid in cached_vndb:
-                                vn_info = dict(cached_vndb[matched_aid])
+                            matched_aid = str(matched_meta.get("matched_app_id") or "")
+                            matched_info = self.service._vn_info_for(matched_aid) if matched_aid else {}
+                            if matched_info:
+                                display_vn = dict(matched_info)
 
-                    game_data["vndb"] = vn_info
-                    patch_info = self.repo.available_patches.get(app_id)
-                    has_local_patch = patch_info is not None
-                    has_vndb_18_patch = vn_info.get("has_18plus_en_patch", False)
-                    is_installed = bool(game_data.get("is_installed", True)) and bool(game_data.get("path"))
+                    game_data["vndb"] = display_vn
 
-                    # Resolve human-readable game title if currently placeholder or empty
                     cur_name = game_data.get("name", "")
-                    if not cur_name or cur_name.startswith("Steam App #"):
-                        if vn_info.get("steam_title"):
-                            game_data["name"] = vn_info["steam_title"]
-                        elif vn_info.get("vn_title"):
-                            game_data["name"] = vn_info["vn_title"]
+                    if not cur_name or str(cur_name).startswith("Steam App #"):
+                        if display_vn.get("steam_title"):
+                            game_data["name"] = display_vn["steam_title"]
+                        elif display_vn.get("vn_title"):
+                            game_data["name"] = display_vn["vn_title"]
                         elif patch_info and patch_info.get("game_name"):
                             game_data["name"] = patch_info["game_name"]
 
-                    if is_non_steam:
-                        gname = (game_data.get("name") or "").strip().lower()
-                        if gname and not (
-                            gname == APP_NAME.lower()
-                            or "vn patch manager" in gname
-                            or "visual novel patch manager" in gname
-                        ):
-                            supported[app_id] = game_data
-                    elif has_local_patch:
-                        supported[app_id] = game_data
-                    elif has_vndb_18_patch and (not is_installed or (is_installed and vn_info.get("is_vn", False))):
-                        if vn_info.get("is_vn", False):
-                            supported[app_id] = game_data
+                    supported[app_id] = game_data
 
                 # Pre-compute status & search index for each supported game in background
                 for aid, gdata in supported.items():

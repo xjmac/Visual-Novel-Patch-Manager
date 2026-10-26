@@ -271,9 +271,8 @@ def test_title_map_and_match_title_to_app_id(tmp_path, temp_config_dir):
     aid, title = repo.match_title_to_app_id("Synthetic Visual Novel Beta - Perfect Edition")
     assert aid == "900002"
 
-    # 4. Word subset matching
-    aid, title = repo.match_title_to_app_id("Synthetic Beta")
-    assert aid == "900002"
+    # 4. A partial title is not an exact normalized match
+    assert repo.match_title_to_app_id("Synthetic Beta") == (None, None)
 
     # 5. Empty or unknown query
     assert repo.match_title_to_app_id("") == (None, None)
@@ -638,6 +637,144 @@ def test_match_title_returns_an_exact_token_set(tmp_path, temp_config_dir):
         aid, title = repo.match_title_to_app_id("example novel")
     assert aid == "900001"
     assert title == "The Example Novel"
+
+
+def _ordered_local_listing(rank):
+    """Force sibling directory order. readdir order is not stable."""
+    from vnpatchmanager.patch_repository import _LocalPatchSource
+
+    real = _LocalPatchSource.list_children
+
+    def ordered(self, path):
+        files, subdirs = real(self, path)
+        subdirs = sorted(subdirs, key=lambda item: rank.get(item[0], 100))
+        return files, subdirs
+
+    return _LocalPatchSource, ordered
+
+
+def test_local_first_patch_json_wins_over_later_json_and_xp3(temp_config_dir, tmp_path):
+    root = tmp_path / "patches"
+    first = root / "first_json"
+    later_json = root / "later_json"
+    later_xp3 = root / "later_xp3"
+    for directory in (first, later_json, later_xp3):
+        directory.mkdir(parents=True)
+    (first / "patch.json").write_text(json.dumps({
+        "steam_app_id": "900501",
+        "game_name": "Synthetic Photon Novel",
+        "extra_key": "keep",
+        "actions": [{"type": "copy_file", "source": "from_first", "destination": "{game_dir}/"}],
+    }))
+    (later_json / "patch.json").write_text(json.dumps({
+        "steam_app_id": "900501",
+        "actions": [{"type": "copy_file", "source": "from_later", "destination": "{game_dir}/"}],
+    }))
+    (later_xp3 / "adult.xp3").write_bytes(b"xp3")
+
+    cm = ConfigManager()
+    cm.config["mode"] = "local"
+    cm.config["local_path"] = str(root)
+    repo = PatchRepository(cm, bundled_db_path=tmp_path / "missing.json")
+
+    def mock_match(query):
+        if "later_xp3" in query:
+            return "900501", "Synthetic Photon Novel"
+        return None, None
+
+    source_cls, ordered = _ordered_local_listing({
+        "first_json": 0,
+        "later_json": 1,
+        "later_xp3": 2,
+    })
+    with patch.object(source_cls, "list_children", ordered), \
+         patch.object(repo, "match_title_to_app_id", side_effect=mock_match):
+        repo.refresh_patches()
+
+    saved = repo.available_patches["900501"]
+    assert saved["patch_source_dir"] == str(first)
+    assert saved["actions"][0]["source"] == "from_first"
+    assert saved["extra_key"] == "keep"
+
+
+def test_subset_title_does_not_assign_archive(temp_config_dir, tmp_path):
+    fake_db = tmp_path / "vndb.json"
+    fake_db.write_text(json.dumps({
+        "900502": {"vn_title": "Synthetic Visual Novel Beta", "patch_releases": []},
+    }))
+    root = tmp_path / "archives"
+    root.mkdir()
+    (root / "Synthetic Beta.zip").write_bytes(b"partial")
+    (root / "Synthetic Visual Novel Beta.zip").write_bytes(b"exact")
+
+    cm = ConfigManager()
+    cm.config["mode"] = "local"
+    cm.config["local_path"] = str(root)
+    with patch("vnpatchmanager.steam_scanner.SteamScanner.get_installed_games", return_value={}), \
+         patch("vnpatchmanager.steam_scanner.SteamScanner.get_owned_games", return_value={}):
+        repo = PatchRepository(cm, bundled_db_path=fake_db)
+        repo.refresh_patches()
+
+    assert list(repo.available_patches) == ["900502"]
+    assert repo.available_patches["900502"]["actions"][0]["source"] == "Synthetic Visual Novel Beta.zip"
+
+
+def test_smb_first_patch_json_wins_over_later_json_and_xp3(temp_config_dir):
+    cm = ConfigManager()
+    cm.config["mode"] = "smb"
+    cm.config["smb_server"] = "192.168.1.100"
+    cm.config["smb_share"] = "VNShare"
+    cm.config["smb_path"] = "Patches/"
+    repo = PatchRepository(cm)
+
+    def mock_listdir(unc):
+        if unc.endswith("FirstJson"):
+            return ["patch.json"]
+        if unc.endswith("LaterJson"):
+            return ["patch.json"]
+        if unc.endswith("LaterXp3"):
+            return ["adult.xp3"]
+        return ["FirstJson", "LaterJson", "LaterXp3"]
+
+    def mock_stat(unc):
+        stat_res = MagicMock()
+        name = unc.rstrip("\\").split("\\")[-1]
+        if name in {"FirstJson", "LaterJson", "LaterXp3"}:
+            stat_res.st_mode = 0o040755
+        else:
+            stat_res.st_mode = 0o100644
+        return stat_res
+
+    def mock_open(path, mode="r"):
+        if str(path).endswith(r"FirstJson\patch.json"):
+            return io.StringIO(json.dumps({
+                "steam_app_id": "900501",
+                "extra_key": "keep",
+                "actions": [{"type": "copy_file", "source": "from_first", "destination": "{game_dir}/"}],
+            }))
+        if str(path).endswith(r"LaterJson\patch.json"):
+            return io.StringIO(json.dumps({
+                "steam_app_id": "900501",
+                "actions": [{"type": "copy_file", "source": "from_later", "destination": "{game_dir}/"}],
+            }))
+        raise OSError(2, "missing")
+
+    def mock_match(query):
+        if "LaterXp3" in query:
+            return "900501", "Synthetic Photon Novel"
+        return None, None
+
+    with patch("smbclient.register_session"), \
+         patch("smbclient.listdir", side_effect=mock_listdir), \
+         patch("smbclient.stat", side_effect=mock_stat), \
+         patch("smbclient.open_file", side_effect=mock_open), \
+         patch.object(repo, "match_title_to_app_id", side_effect=mock_match):
+        repo.refresh_patches()
+
+    saved = repo.available_patches["900501"]
+    assert saved["patch_source_dir"].endswith(r"FirstJson")
+    assert saved["actions"][0]["source"] == "from_first"
+    assert saved["extra_key"] == "keep"
 
 
 

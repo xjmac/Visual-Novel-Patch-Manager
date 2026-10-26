@@ -1,10 +1,9 @@
 import os
 import json
 import re
-import difflib
 import logging
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
 from .types import PatchData
 from .utils import extract_part_numbers, find_database_file as _find_db
@@ -37,6 +36,11 @@ class PatchRepository:
         "x": "10", "ix": "9", "viii": "8", "vii": "7", "vi": "6",
         "v": "5", "iv": "4", "iii": "3", "ii": "2", "i": "1"
     }
+    _PAYLOAD_SUFFIXES = (
+        ".pfs.010", ".pfs.040", ".pfs.011", ".pfs.041", ".pfs.020", ".pfs.050", ".xp3", ".arc",
+    )
+    _PARENT_NAME_PREFIXES = ("patch", "r18", "amanatsu_patch", "amanatsu_plus", "senrenbanka")
+    _ARCHIVE_SUFFIXES = (".zip", ".7z", ".rar")
 
     def _get_number_variants(self, text: str) -> list[str]:
         """Generates variants swapping between Roman numerals and Arabic digits (e.g. 'part i' <-> 'part 1')."""
@@ -73,7 +77,7 @@ class PatchRepository:
                     title_map[var] = (str(aid_val), v_name)
                 # Also index clean version without edition/patch keywords
                 c_var = re.sub(
-                    r"(?i)\b(?:perfect edition|edition|r-?18|patch|steam|dlc|uncensored|restoration)\b|(?<!\w)18\+",
+                    r"(?i)\b(?:perfect edition|edition|r-?18|patch|steam|dlc|uncensored|restoration)\b|(?<!\w)18\+|\b18\s+plus\b",
                     "",
                     var,
                 )
@@ -129,7 +133,7 @@ class PatchRepository:
                 logger.warning(f"Error loading title map for patch repository: {e}")
 
         self._title_map = title_map
-        # Precompute pre-cleaned word sets for fast fuzzy/word-subset matching
+        # Equal token sets after dropping the/a/an/edition. Partial titles are not matches.
         self._title_tokens = [
             (aid, v_title, set(re.sub(r"\b(edition|the|a|an)\b", "", t_norm).strip().split()))
             for t_norm, (aid, v_title) in title_map.items()
@@ -144,7 +148,7 @@ class PatchRepository:
 
         q_norm = self._normalize_title(query)
         q_clean = re.sub(
-            r"(?i)\b(?:perfect edition|edition|r-?18|patch|steam|dlc|rar|zip|7z)\b|(?<!\w)18\+",
+            r"(?i)\b(?:perfect edition|edition|r-?18|patch|steam|dlc|rar|zip|7z)\b|(?<!\w)18\+|\b18\s+plus\b",
             "",
             q_norm,
         ).strip()
@@ -159,27 +163,15 @@ class PatchRepository:
             if var in title_map:
                 return title_map[var]
 
-        # 2. Word set matching using precomputed token sets
-        for q_check in [q_clean, q_norm]:
+        # Equal token sets only. A partial title is not a match.
+        for q_check in (q_clean, q_norm):
             for var in self._get_number_variants(q_check):
                 q_words = set(var.split())
-                best_aid, best_title, best_score = None, None, 0
+                if not q_words:
+                    continue
                 for aid, v_title, t_words in getattr(self, "_title_tokens", []):
                     if q_words == t_words:
                         return aid, v_title
-                    if q_words and (q_words.issubset(t_words) or t_words.issubset(q_words)):
-                        score = len(q_words & t_words) / max(len(q_words | t_words), 1)
-                        if score > best_score:
-                            best_score = score
-                            best_aid = aid
-                            best_title = v_title
-
-                if best_score >= 0.5:
-                    return best_aid, best_title
-
-        close = difflib.get_close_matches(q_clean, list(title_map.keys()), n=1, cutoff=0.6)
-        if close:
-            return title_map[close[0]]
 
         return None, None
 
@@ -235,6 +227,130 @@ class PatchRepository:
                 logger.debug(f"Error reading readme {rf}: {e}")
         return candidates
 
+    def _store_first(self, app_id, record: dict) -> None:
+        """Keep the first record for an app id. A later folder does not replace it."""
+        key = str(app_id)
+        if key in self.available_patches:
+            return
+        self.available_patches[key] = record
+
+    def _match_readme_or_name(self, readme_candidates, fallback: str):
+        for cand in readme_candidates:
+            aid, title = self.match_title_to_app_id(cand)
+            if aid:
+                return aid, title
+        return self.match_title_to_app_id(fallback)
+
+    def _payload_folder_name(self, folder_name: str, parent_name: str) -> str:
+        if folder_name.lower().startswith(self._PARENT_NAME_PREFIXES):
+            return parent_name
+        return folder_name
+
+    def _auto_record(self, aid: str, title, fallback_name: str, actions: list, source_dir: str):
+        return aid, {
+            "steam_app_id": aid,
+            "game_name": title or fallback_name,
+            "actions": actions,
+            "patch_source_dir": source_dir,
+        }
+
+    def _records_for_directory(
+        self,
+        *,
+        folder_name: str,
+        parent_name: str,
+        files: list,
+        subdir_names: list,
+        readme_candidates: list,
+        explicit: Optional[dict],
+        source_dir: str,
+    ) -> tuple[list, bool]:
+        """Return patch records for one directory and whether descent should stop.
+
+        An explicit patch.json, a matched RPA folder, and a matched engine payload
+        stop descent even when that app id was already stored.
+        """
+        if explicit is not None and explicit.get("steam_app_id") is not None:
+            data = dict(explicit)
+            data["patch_source_dir"] = source_dir
+            return [(str(explicit.get("steam_app_id")), data)], True
+
+        rpa_files = [name for name in files if name.endswith(".rpa")]
+        if rpa_files:
+            aid, title = self._match_readme_or_name(readme_candidates, folder_name)
+            if aid:
+                actions = [
+                    {"type": "copy_file", "source": rpa, "destination": "{game_dir}/game/"}
+                    for rpa in rpa_files
+                ]
+                return [self._auto_record(aid, title, folder_name, actions, source_dir)], True
+
+        payload_files = [
+            name for name in files if any(name.endswith(ext) for ext in self._PAYLOAD_SUFFIXES)
+        ]
+        if payload_files or "movie" in subdir_names:
+            name_candidate = self._payload_folder_name(folder_name, parent_name)
+            aid, title = self._match_readme_or_name(readme_candidates, name_candidate)
+            if aid:
+                actions = [{"type": "copy_file", "source": ".", "destination": "{game_dir}/"}]
+                return [self._auto_record(aid, title, name_candidate, actions, source_dir)], True
+
+        records = []
+        archives = [
+            name for name in files if any(name.lower().endswith(ext) for ext in self._ARCHIVE_SUFFIXES)
+        ]
+        for arc in archives:
+            aid, title = self.match_title_to_app_id(arc)
+            if not aid:
+                aid, title = self._match_readme_or_name(readme_candidates, folder_name)
+            if not aid:
+                continue
+            actions = [{"type": "extract_archive", "source": arc, "destination": "{game_dir}/"}]
+            records.append(self._auto_record(aid, title, folder_name, actions, source_dir))
+        return records, False
+
+    def _walk_patches(self, source, root) -> None:
+        seen = set()
+
+        def visit(path) -> None:
+            label = source.label(path)
+            if label in seen:
+                return
+            seen.add(label)
+            folder_name, parent_name = source.names(path)
+            try:
+                files, subdirs = source.list_children(path)
+            except OSError as exc:
+                source.note_list_error(path, exc)
+                return
+            explicit = source.read_explicit(path)
+            if explicit is None:
+                readme_candidates = self._extract_readme_candidates(
+                    files,
+                    lambda fname, current=path: source.read_prefix(current, fname),
+                )
+            else:
+                readme_candidates = []
+            records, prune = self._records_for_directory(
+                folder_name=folder_name,
+                parent_name=parent_name,
+                files=files,
+                subdir_names=[name for name, _sub in subdirs],
+                readme_candidates=readme_candidates,
+                explicit=explicit,
+                source_dir=label,
+            )
+            for app_id, record in records:
+                self._store_first(app_id, record)
+            if prune:
+                return
+            for _name, subpath in subdirs:
+                if subpath is None:
+                    continue
+                visit(subpath)
+
+        visit(root)
+
     def _scan_local(self):
         raw = self.cm.config.get("local_path")
         if raw is None or not str(raw).strip():
@@ -247,124 +363,7 @@ class PatchRepository:
             logger.warning(f"Local patch directory not found: {base_path}")
             return
 
-        for root, dirs, files in os.walk(base_path):
-            r_path = Path(root)
-
-            # 1. Explicit patch.json has highest priority
-            patch_json = r_path / "patch.json"
-            if patch_json.exists():
-                try:
-                    with open(patch_json, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    app_id = data.get("steam_app_id")
-                    if app_id is not None:
-                        app_id = str(app_id)
-                        data["patch_source_dir"] = str(r_path)
-                        self.available_patches[app_id] = data
-                        dirs[:] = [] # Do not recurse deeper into subfolders of this patch
-                        continue
-                except (OSError, json.JSONDecodeError) as e:
-                    logger.warning(f"Error reading {patch_json}: {e}")
-
-            # Helper to extract readme candidates for this directory
-            def _local_read(fname: str) -> bytes:
-                target = r_path / fname
-                try:
-                    if target.is_file() and target.stat().st_size < 65536:
-                        return target.read_bytes()
-                except OSError:
-                    pass
-                return b""
-
-            readme_candidates = self._extract_readme_candidates(files, _local_read)
-
-            # 2. Auto-detection: Ren'Py RPA patches
-            rpa_files = [f for f in files if f.endswith(".rpa")]
-            if rpa_files:
-                aid, title = None, None
-                for cand in readme_candidates:
-                    aid, title = self.match_title_to_app_id(cand)
-                    if aid:
-                        break
-                if not aid:
-                    aid, title = self.match_title_to_app_id(r_path.name)
-                if aid and aid not in self.available_patches:
-                    actions = [
-                        {
-                            "type": "copy_file",
-                            "source": rpa,
-                            "destination": "{game_dir}/game/"
-                        }
-                        for rpa in rpa_files
-                    ]
-                    self.available_patches[aid] = {
-                        "steam_app_id": aid,
-                        "game_name": title or r_path.name,
-                        "actions": actions,
-                        "patch_source_dir": str(r_path)
-                    }
-                    dirs[:] = []
-                    continue
-
-            # 3. Auto-detection: Extracted engine payloads (.pfs, .xp3, .arc, movie)
-            payload_files = [
-                f for f in files
-                if any(f.endswith(ext) for ext in [".pfs.010", ".pfs.040", ".pfs.011", ".pfs.041", ".pfs.020", ".pfs.050", ".xp3", ".arc"])
-            ]
-            has_movie_dir = "movie" in dirs
-            if payload_files or has_movie_dir:
-                name_candidate = (
-                    r_path.parent.name
-                    if r_path.name.lower().startswith(("patch", "r18", "amanatsu_patch", "amanatsu_plus", "senrenbanka"))
-                    else r_path.name
-                )
-                aid, title = None, None
-                for cand in readme_candidates:
-                    aid, title = self.match_title_to_app_id(cand)
-                    if aid:
-                        break
-                if not aid:
-                    aid, title = self.match_title_to_app_id(name_candidate)
-                if aid:
-                    self.available_patches[aid] = {
-                        "steam_app_id": aid,
-                        "game_name": title or name_candidate,
-                        "actions": [
-                            {
-                                "type": "copy_file",
-                                "source": ".",
-                                "destination": "{game_dir}/"
-                            }
-                        ],
-                        "patch_source_dir": str(r_path)
-                    }
-                    dirs[:] = []
-                    continue
-
-            # 4. Auto-detection: Standalone archives (.zip, .7z, .rar)
-            archives = [f for f in files if any(f.lower().endswith(ext) for ext in [".zip", ".7z", ".rar"])]
-            for arc in archives:
-                aid, title = self.match_title_to_app_id(arc)
-                if not aid:
-                    for cand in readme_candidates:
-                        aid, title = self.match_title_to_app_id(cand)
-                        if aid:
-                            break
-                if not aid:
-                    aid, title = self.match_title_to_app_id(r_path.name)
-                if aid and aid not in self.available_patches:
-                    self.available_patches[aid] = {
-                        "steam_app_id": aid,
-                        "game_name": title or r_path.name,
-                        "actions": [
-                            {
-                                "type": "extract_archive",
-                                "source": arc,
-                                "destination": "{game_dir}/"
-                            }
-                        ],
-                        "patch_source_dir": str(r_path)
-                    }
+        self._walk_patches(_LocalPatchSource(), base_path)
 
     def _scan_smb(self):
         if smbclient is None:
@@ -383,143 +382,112 @@ class PatchRepository:
         try:
             smbclient.register_session(server, username=username, password=password)
             base_unc = rf"\\{server}\{share}\{subpath.strip('/')}"
+            self._walk_patches(_SmbPatchSource(), base_unc)
+        except Exception as exc:
+            logger.error(f"SMB Connection Error: {exc}")
 
-            # Recursive SMB walk
-            def _walk_smb(current_unc):
+
+class _LocalPatchSource:
+    """Directory reads for a local patch folder. Symlink directories are not walked."""
+
+    def names(self, path: Path) -> tuple[str, str]:
+        return path.name, path.parent.name
+
+    def label(self, path: Path) -> str:
+        return str(path)
+
+    def note_list_error(self, path: Path, exc: OSError) -> None:
+        logger.debug(f"Error listing local directory {path}: {exc}")
+
+    def list_children(self, path: Path):
+        files = []
+        subdirs = []
+        with os.scandir(path) as entries:
+            for entry in entries:
                 try:
-                    entries = smbclient.listdir(current_unc)
-                except OSError as e:
-                    logger.debug(f"Error listing SMB directory {current_unc}: {e}")
-                    return
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirs.append((entry.name, Path(entry.path)))
+                    elif entry.is_symlink() and entry.is_dir(follow_symlinks=True):
+                        subdirs.append((entry.name, None))
+                    else:
+                        files.append(entry.name)
+                except OSError:
+                    continue
+        return files, subdirs
 
-                # Check for patch.json
-                patch_json_unc = rf"{current_unc}\patch.json"
-                try:
-                    with smbclient.open_file(patch_json_unc, mode="r") as f:
-                        data = json.load(f)
-                    app_id = data.get("steam_app_id")
-                    if app_id is not None:
-                        app_id = str(app_id)
-                        data["patch_source_dir"] = current_unc
-                        self.available_patches[app_id] = data
-                        return
-                except (OSError, json.JSONDecodeError) as e:
-                    logger.debug(f"Error reading patch.json at {patch_json_unc}: {e}")
+    def read_explicit(self, path: Path) -> Optional[dict]:
+        patch_json = path / "patch.json"
+        if not patch_json.exists():
+            return None
+        try:
+            with open(patch_json, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            app_id = data.get("steam_app_id")
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning(f"Error reading {patch_json}: {exc}")
+            return None
+        if app_id is None:
+            return None
+        return data
 
-                # Check directory entries
-                files = []
-                subdirs = []
-                for entry in entries:
-                    entry_unc = rf"{current_unc}\{entry}"
-                    try:
-                        stat = smbclient.stat(entry_unc)
-                        if stat.st_mode & 0o040000:
-                            subdirs.append((entry, entry_unc))
-                        else:
-                            files.append(entry)
-                    except OSError as e:
-                        logger.debug(f"Error statting SMB entry {entry_unc}: {e}")
+    def read_prefix(self, path: Path, fname: str) -> bytes:
+        target = path / fname
+        try:
+            if target.is_file() and target.stat().st_size < 65536:
+                return target.read_bytes()
+        except OSError:
+            pass
+        return b""
 
-                parts = [p for p in current_unc.split("\\") if p]
-                current_folder_name = parts[-1] if parts else ""
-                parent_folder_name = parts[-2] if len(parts) >= 2 else current_folder_name
 
-                # Helper to extract readme candidates over SMB
-                def _smb_read(fname: str) -> bytes:
-                    try:
-                        with smbclient.open_file(rf"{current_unc}\{fname}", mode="rb") as f:
-                            return f.read(65536)
-                    except Exception:
-                        return b""
+class _SmbPatchSource:
+    """Directory reads for an SMB share. Paths stay in UNC form."""
 
-                readme_candidates = self._extract_readme_candidates(files, _smb_read)
+    def names(self, path: str) -> tuple[str, str]:
+        parts = [part for part in str(path).split("\\") if part]
+        folder = parts[-1] if parts else ""
+        parent = parts[-2] if len(parts) >= 2 else folder
+        return folder, parent
 
-                # 2. RPA auto-detection
-                rpa_files = [f for f in files if f.endswith(".rpa")]
-                if rpa_files:
-                    aid, title = None, None
-                    for cand in readme_candidates:
-                        aid, title = self.match_title_to_app_id(cand)
-                        if aid:
-                            break
-                    if not aid:
-                        aid, title = self.match_title_to_app_id(current_folder_name)
-                    if aid and aid not in self.available_patches:
-                        actions = [
-                            {"type": "copy_file", "source": rpa, "destination": "{game_dir}/game/"}
-                            for rpa in rpa_files
-                        ]
-                        self.available_patches[aid] = {
-                            "steam_app_id": aid,
-                            "game_name": title or current_folder_name,
-                            "actions": actions,
-                            "patch_source_dir": current_unc
-                        }
-                        return
+    def label(self, path: str) -> str:
+        return str(path)
 
-                # 3. Auto-detection: Extracted engine payloads (.pfs, .xp3, .arc, movie)
-                payload_files = [
-                    f for f in files
-                    if any(f.endswith(ext) for ext in [".pfs.010", ".pfs.040", ".pfs.011", ".pfs.041", ".pfs.020", ".pfs.050", ".xp3", ".arc"])
-                ]
-                has_movie_dir = any(sub[0] == "movie" for sub in subdirs)
-                if payload_files or has_movie_dir:
-                    name_candidate = (
-                        parent_folder_name
-                        if current_folder_name.lower().startswith(("patch", "r18", "amanatsu_patch", "amanatsu_plus", "senrenbanka"))
-                        else current_folder_name
-                    )
-                    aid, title = None, None
-                    for cand in readme_candidates:
-                        aid, title = self.match_title_to_app_id(cand)
-                        if aid:
-                            break
-                    if not aid:
-                        aid, title = self.match_title_to_app_id(name_candidate)
-                    if aid and aid not in self.available_patches:
-                        self.available_patches[aid] = {
-                            "steam_app_id": aid,
-                            "game_name": title or name_candidate,
-                            "actions": [
-                                {
-                                    "type": "copy_file",
-                                    "source": ".",
-                                    "destination": "{game_dir}/"
-                                }
-                            ],
-                            "patch_source_dir": current_unc
-                        }
-                        return
+    def note_list_error(self, path: str, exc: OSError) -> None:
+        logger.debug(f"Error listing SMB directory {path}: {exc}")
 
-                # 4. Auto-detection: Standalone archives (.zip, .7z, .rar)
-                archives = [f for f in files if any(f.lower().endswith(ext) for ext in [".zip", ".7z", ".rar"])]
-                for arc in archives:
-                    aid, title = self.match_title_to_app_id(arc)
-                    if not aid:
-                        for cand in readme_candidates:
-                            aid, title = self.match_title_to_app_id(cand)
-                            if aid:
-                                break
-                    if not aid:
-                        aid, title = self.match_title_to_app_id(current_folder_name)
-                    if aid and aid not in self.available_patches:
-                        self.available_patches[aid] = {
-                            "steam_app_id": aid,
-                            "game_name": title or current_folder_name,
-                            "actions": [
-                                {
-                                    "type": "extract_archive",
-                                    "source": arc,
-                                    "destination": "{game_dir}/"
-                                }
-                            ],
-                            "patch_source_dir": current_unc
-                        }
+    def list_children(self, path: str):
+        entries = smbclient.listdir(path)
+        files = []
+        subdirs = []
+        for entry in entries:
+            entry_unc = rf"{path}\{entry}"
+            try:
+                stat = smbclient.stat(entry_unc)
+            except OSError as exc:
+                logger.debug(f"Error statting SMB entry {entry_unc}: {exc}")
+                continue
+            if stat.st_mode & 0o040000:
+                subdirs.append((entry, entry_unc))
+            else:
+                files.append(entry)
+        return files, subdirs
 
-                for _, subdir_unc in subdirs:
-                    _walk_smb(subdir_unc)
+    def read_explicit(self, path: str) -> Optional[dict]:
+        patch_json_unc = rf"{path}\patch.json"
+        try:
+            with smbclient.open_file(patch_json_unc, mode="r") as handle:
+                data = json.load(handle)
+            app_id = data.get("steam_app_id")
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.debug(f"Error reading patch.json at {patch_json_unc}: {exc}")
+            return None
+        if app_id is None:
+            return None
+        return data
 
-            _walk_smb(base_unc)
-
-        except Exception as e:
-            logger.error(f"SMB Connection Error: {e}")
+    def read_prefix(self, path: str, fname: str) -> bytes:
+        try:
+            with smbclient.open_file(rf"{path}\{fname}", mode="rb") as handle:
+                return handle.read(65536)
+        except Exception:
+            return b""

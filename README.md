@@ -14,6 +14,7 @@ A lightweight, automated Visual Novel patch manager designed to streamline patch
   - Scans Steam libraries across default paths, secondary storage, and microSD cards.
   - Full support for both native Linux Steam and Flatpak Steam installations.
   - Automatically identifies installed Visual Novels using `appmanifest` files and internal database matching.
+  - The desktop window and Quick Access use one list. A Steam app appears when its VNDB record has `is_vn` and `has_18plus_en_patch`. A non-Steam shortcut appears when its normalized name is one of those titles. A patch file alone does not add a Steam game.
 
 - **📖 VNDB Integration & Cover Art**
   - Matches Steam App IDs against VNDB (Visual Novel Database) metadata.
@@ -22,6 +23,7 @@ A lightweight, automated Visual Novel patch manager designed to streamline patch
 - **📁 Flexible Patch Sources (Local & SMB / Network Shares)**
   - Scan local directories or SMB network storage for patches.
   - Recursive search automatically pairs patch files/archives with your installed games.
+  - The first `patch.json` for a Steam app id is kept. A later `patch.json`, RPA folder, engine payload, or archive does not replace it. Auto-detected names must match the normalized title, including part numbers. A partial title does not match.
   - Supports standard archive formats (`.zip`, `.rar`, `.7z`, `.tar`, `.tar.gz`, etc.).
 
 - **⚙️ Multi-Mode Patch Installer**
