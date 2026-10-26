@@ -26,12 +26,15 @@ A lightweight, automated Visual Novel patch manager designed to streamline patch
 
 - **⚙️ Multi-Mode Patch Installer**
   - Direct file extraction & replacement for data/archive patches.
-  - Wine/Proton execution support for Windows `.exe` patch installers.
+  - Wine/Proton execution support for Windows `.exe` patch installers. Proton runs only when the game record has an absolute Steam library path, and the prefix is `<library>/steamapps/compatdata/<app id>`.
 
 - **🛡️ Built-in Backup & Rollback System**
   - Applies a patch to a full clone of the install, writes the backup only after every action succeeds, then swaps that checked tree into place.
+  - The first successful patch stores a full copy of the game in `.backup` inside the install, on the same disk. Rollback uses that copy and does not re-download the game. Uninstalling the game in Steam deletes the copy. A later Steam install is a clean game and can be patched again.
   - Restore builds a checked tree beside the install and swaps it in only after the staged hashes match.
-  - Keeps live saves: any path under `save`, `saves`, or `savedata`, and any `*.save` file, is copied from the running install and is left in place across rollback.
+  - Keeps live saves: any path under `save`, `saves`, or `savedata`, and any `*.save` file, is copied from the running install and is left in place across rollback. A content directory whose name is `save` or `saves` is kept as well.
+  - A failed copy, archive, or Inno action leaves the live install unchanged. A Proton or Wine installer is not confined and can write anywhere the user can write. Those outside writes stay if the swap is aborted.
+  - Stopping the app while it is still staging can leave a `.vnpm-stage-*` directory beside the install.
   - Can ask Steam to validate the game's files when a local restore is not enough.
 
 - **🎯 Non-Steam Shortcuts**
@@ -84,7 +87,9 @@ cd Visual-Novel-Patch-Manager
 ./start.sh
 ```
 
-`./start.sh` creates a repository-local `.venv`, installs `requirements.txt`, and forwards any extra arguments to the app (for example `./start.sh --list`).
+`./start.sh` creates a repository-local `.venv`, installs `requirements.txt`, and forwards any extra arguments to the app (for example `./start.sh --list`). It does not install pytest.
+
+The installer puts `7z` and `innoextract` in `~/.local/share/vnpm/bin`. Settings, including an SMB password, are stored in `~/.config/vnpatchmanager/config.json` with mode `0600`. When the installed launcher has no terminal, it appends to `~/.local/share/vnpm/vnpm.log` and moves that file to `vnpm.log.1` once it is larger than 1 MiB. The desktop window names that log in the footer when its own output is not a terminal.
 
 ---
 
@@ -149,7 +154,7 @@ Visual-Novel-Patch-Manager/
 
 `./start.sh` creates `.venv` and installs runtime packages from `requirements.txt`. That environment does not include pytest. `./install.sh` uses `~/.local/share/vnpm/venv` and also does not include pytest.
 
-Install the `dev` extra (pytest, pytest-cov, and ruff), then run the suite with the same interpreter. Python 3.10 through 3.14 are supported. CustomTkinter tests need a display; on a headless machine, `xvfb-run` provides one:
+Install the `dev` extra (pytest, pytest-cov, and ruff), then run the suite with the same interpreter. Python 3.10 through 3.14 are supported. CustomTkinter tests need a display; on a headless machine, `xvfb-run` provides one. CI on Ubuntu 24.04 runs this suite for Python 3.10 through 3.14 and checks `vnpatchmanager/`, `tests/`, and `decky-plugin/` with Ruff rules `E`, `F`, and `W`:
 
 ```bash
 python -m pip install -e ".[dev]"
