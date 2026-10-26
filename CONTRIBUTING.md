@@ -12,6 +12,8 @@ python -m pip install -e ".[dev]"
 
 `./start.sh` installs the runtime packages from `requirements.txt` into a repository-local `.venv`. That environment does not include pytest. `./install.sh` uses `~/.local/share/vnpm/venv` and also does not include pytest.
 
+`uv.lock` pins the runtime dependencies and the dev extra. After a range change in `pyproject.toml`, refresh it with `uv lock`. CI runs `uv lock --check` with uv 0.13.1 and installs that locked set. `./start.sh` and `./install.sh` still install the runtime ranges and do not need uv.
+
 ## Checks
 
 Ruff is limited to rules `E`, `F`, and `W`:

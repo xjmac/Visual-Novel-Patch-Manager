@@ -90,7 +90,7 @@ cd Visual-Novel-Patch-Manager
 ./start.sh
 ```
 
-`./start.sh` creates a repository-local `.venv`, installs `requirements.txt`, and forwards any extra arguments to the app (for example `./start.sh --list`). It does not install pytest.
+`./start.sh` creates a repository-local `.venv`, installs `requirements.txt`, and forwards any extra arguments to the app (for example `./start.sh --list`). It does not install pytest. `uv.lock` pins the runtime packages and the dev extra. `./start.sh` and `./install.sh` still install the runtime ranges and do not use uv.
 
 The installer puts `7z` and `innoextract` in `~/.local/share/vnpm/bin`. Settings, including an SMB password, are stored in `~/.config/vnpatchmanager/config.json` with mode `0600`. A save writes a temporary file in that directory, fsyncs it, and replaces `config.json`, so a crash mid-save leaves the previous settings. When the installed launcher has no terminal, it appends to `~/.local/share/vnpm/vnpm.log` and moves that file to `vnpm.log.1` once it is larger than 1 MiB. The desktop window names that log in the footer when its own output is not a terminal.
 
@@ -145,6 +145,7 @@ Visual-Novel-Patch-Manager/
 ├── uninstall.sh              # Remove the app, venv, and Steam shortcuts
 ├── start.sh                  # Dev launcher; creates .venv from requirements.txt
 ├── pyproject.toml            # Package metadata, vnpm script, dev extra
+├── uv.lock                   # Pinned runtime and dev dependencies
 ├── requirements.txt          # Runtime dependencies only
 ├── vnpatchmanager.py         # Main entry point script
 ├── LICENSE                   # MIT License
@@ -157,7 +158,7 @@ Visual-Novel-Patch-Manager/
 
 `./start.sh` creates `.venv` and installs runtime packages from `requirements.txt`. That environment does not include pytest. `./install.sh` uses `~/.local/share/vnpm/venv` and also does not include pytest.
 
-Install the `dev` extra (pytest, pytest-cov, and ruff), then run the suite with the same interpreter. Python 3.10 through 3.14 are supported. CustomTkinter tests need a display; on a headless machine, `xvfb-run` provides one. CI on Ubuntu 24.04 runs this suite for Python 3.10 through 3.14 and checks `vnpatchmanager/`, `tests/`, and `decky-plugin/` with Ruff rules `E`, `F`, and `W`:
+Install the `dev` extra (pytest, pytest-cov, and ruff), then run the suite with the same interpreter. Python 3.10 through 3.14 are supported. CustomTkinter tests need a display; on a headless machine, `xvfb-run` provides one. CI on Ubuntu 24.04 installs the locked dev set from `uv.lock`, runs this suite for Python 3.10 through 3.14, and checks `vnpatchmanager/`, `tests/`, and `decky-plugin/` with Ruff rules `E`, `F`, and `W`:
 
 ```bash
 python -m pip install -e ".[dev]"
