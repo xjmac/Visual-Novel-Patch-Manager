@@ -49,7 +49,7 @@ A lightweight, automated Visual Novel patch manager designed to streamline patch
   - Seamless operation in Steam Deck Desktop Mode, or launched via Game Mode as a non-Steam shortcut.
 
 - **🔌 Game Mode Daemon**
-  - `vnpm --daemon` (also `--service`) serves JSON-RPC on `~/.cache/vnpatchmanager/vnpm.sock` for the Decky Loader plugin. Long calls return a job id, and the plugin polls for the result.
+  - `vnpm --daemon` (also `--service`) serves JSON-RPC on `~/.cache/vnpatchmanager/vnpm.sock` for the Decky Loader plugin. That directory is mode `0700`. Long calls return a job id, and the plugin polls for the result. The daemon keeps at most 64 waiting jobs.
   - Plugin setup is documented in [decky-plugin/README.md](decky-plugin/README.md).
 
 - **🎬 Codec Fixes**

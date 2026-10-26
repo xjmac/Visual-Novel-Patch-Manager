@@ -11,6 +11,23 @@ def test_cover_art_manager_init(tmp_path):
     assert mgr.cache_dir == cache_dir
 
 
+def test_cover_cache_restricts_named_parent(tmp_path):
+    """Covers live under vnpatchmanager, and that directory is mode 0700."""
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    outer.chmod(0o755)
+    cache = outer / "vnpatchmanager"
+    cache.mkdir()
+    cache.chmod(0o755)
+    covers = cache / "covers"
+
+    CoverArtManager(cache_dir=covers)
+
+    assert covers.is_dir()
+    assert cache.stat().st_mode & 0o777 == 0o700
+    assert outer.stat().st_mode & 0o777 == 0o755
+
+
 def test_generate_fallback_image(tmp_path):
     mgr = CoverArtManager(cache_dir=tmp_path)
     img = mgr.generate_fallback_image("Synthetic VN Alpha", size=(280, 130))

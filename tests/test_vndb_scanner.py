@@ -20,6 +20,21 @@ def test_vndb_scanner_init_and_cache(tmp_path):
     assert new_scanner.cache["900001"]["vn_id"] == "v90001"
 
 
+def test_scanner_restricts_named_cache_directory(tmp_path):
+    """A cache parent named vnpatchmanager is mode 0700. The directory above it is not."""
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    outer.chmod(0o755)
+    cache = outer / "vnpatchmanager"
+    cache.mkdir()
+    cache.chmod(0o755)
+
+    VNDBScanner(cache_file=cache / "vndb_cache.json")
+
+    assert cache.stat().st_mode & 0o777 == 0o700
+    assert outer.stat().st_mode & 0o777 == 0o755
+
+
 def test_check_app_ids_cached_valid(tmp_path):
     cache_file = tmp_path / "vndb_cache.json"
     now = time.time()

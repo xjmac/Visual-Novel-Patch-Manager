@@ -5,7 +5,7 @@ import re
 import time
 from pathlib import Path
 import requests
-from .utils import extract_part_numbers, find_database_file as _find_db, is_mocked
+from .utils import ensure_private_cache_dir, extract_part_numbers, find_database_file as _find_db, is_mocked
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,7 @@ class VNDBScanner:
         self.cache_file = cache_file or self.CACHE_FILE
         self.bundled_db_path = bundled_db_path or self.find_database_file()
         self._session = session or requests.Session()
-        self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_cache_dir(self.cache_file.parent)
         self.bundled_db = self._load_bundled_db()
         self.cache = self._load_cache()
 

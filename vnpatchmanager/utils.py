@@ -3,6 +3,7 @@ Shared utilities for Visual Novel Patch Manager (VNPM).
 """
 
 import logging
+import os
 from pathlib import Path
 from typing import Optional
 from unittest.mock import Mock
@@ -28,6 +29,18 @@ def find_database_file(explicit_path: Optional[Path] = None) -> Path:
         if c.exists():
             return c
     return candidates[0]
+
+
+def ensure_private_cache_dir(path: Path) -> None:
+    """Create `path`. Set mode 0700 only when the directory name is vnpatchmanager.
+
+    Ancestors such as `~/.cache` keep the mode mkdir already applied. Any other
+    directory name is created and left unchanged so tests can use a temporary parent.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    if path.name != "vnpatchmanager":
+        return
+    os.chmod(path, 0o700)
 
 
 def is_mocked(func) -> bool:

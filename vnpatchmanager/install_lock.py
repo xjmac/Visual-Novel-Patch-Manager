@@ -7,6 +7,8 @@ from pathlib import Path
 
 import fcntl
 
+from .utils import ensure_private_cache_dir
+
 LOCK_DIR = Path.home() / ".cache" / "vnpatchmanager" / "locks"
 
 
@@ -20,6 +22,7 @@ def install_lock(install_path: Path):
     """
     resolved = str(Path(install_path).resolve())
     digest = hashlib.sha256(resolved.encode()).hexdigest()
+    ensure_private_cache_dir(LOCK_DIR.parent)
     LOCK_DIR.mkdir(parents=True, exist_ok=True)
     lock_path = LOCK_DIR / f"{digest}.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)

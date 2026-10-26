@@ -7,6 +7,7 @@ import ast
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -33,7 +34,7 @@ from vnpatchmanager.gui.theme import (
 from vnpatchmanager.gui.views.poster_card import create_poster_card
 from vnpatchmanager.gui.views.game_detail_view import show_game_detail_modal
 from vnpatchmanager.codec_fixer import CodecFixer
-from vnpatchmanager.install_lock import LOCK_DIR
+from vnpatchmanager.install_lock import LOCK_DIR, install_lock
 from vnpatchmanager.ipc_service import VNPMService, IPCServer, VNPMClient
 from vnpatchmanager.patch_execution import PatchExecutionEngine
 
@@ -469,6 +470,24 @@ def test_install_lock_blocks_second_caller(tmp_path):
     assert os.stat(digest_path).st_mode & 0o777 == 0o600
 
 
+def test_install_lock_restricts_the_cache_directory(tmp_path, monkeypatch):
+    """The cache directory named vnpatchmanager is mode 0700. Its parent stays put."""
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    outer.chmod(0o755)
+    cache = outer / "vnpatchmanager"
+    cache.mkdir()
+    cache.chmod(0o755)
+    monkeypatch.setattr("vnpatchmanager.install_lock.LOCK_DIR", cache / "locks")
+
+    with install_lock(tmp_path / "Example Visual Novel"):
+        pass
+
+    assert cache.stat().st_mode & 0o777 == 0o700
+    assert outer.stat().st_mode & 0o777 == 0o755
+    assert (cache / "locks").is_dir()
+
+
 def test_install_lock_released_when_engine_raises(tmp_path):
     """An engine exception returns failure and does not leave the install lock held."""
     _steam_root, _install, app_id, games, patch_data = _steam_library_game(tmp_path, app_id="334")
@@ -760,6 +779,111 @@ def test_ipc_finished_jobs_drop_the_oldest(tmp_path):
         assert ids[0] not in kept
     finally:
         server.stop()
+
+
+def test_ipc_incoming_queue_stops_at_64(tmp_path):
+    """One running job plus 64 queued jobs is the limit. The next call is refused."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def block(app_id, log_callback=None):
+        started.set()
+        assert release.wait(timeout=5)
+        return {"success": True}
+
+    service = MagicMock()
+    service.apply_patch.side_effect = block
+    server, client = _job_server(tmp_path, service, name="incoming.sock")
+    try:
+        first = client.apply_patch("running")
+        assert started.wait(timeout=3)
+        ids = []
+        for index in range(64):
+            ticket = client.apply_patch(str(index))
+            assert ticket["status"] == "queued"
+            ids.append(ticket["job_id"])
+
+        listed = client.list_jobs()
+        assert len(listed) == 65
+        assert client.get_job(first["job_id"])["status"] == "running"
+        with pytest.raises(RuntimeError, match="job queue is full"):
+            client.apply_patch("overflow")
+        assert client.get_job("not-a-real-job") == {"job_id": "not-a-real-job", "status": "missing"}
+        assert len(client.list_jobs()) == 65
+
+        release.set()
+        last = client.wait_job(ids[-1], timeout=30)
+        assert last["status"] == "succeeded"
+        kept = {job["job_id"] for job in client.list_jobs()}
+        assert ids[-1] in kept
+        assert len(kept) == 64
+
+        again = client.apply_patch("after")
+        assert again["status"] == "queued"
+        assert client.wait_job(again["job_id"], timeout=5)["status"] == "succeeded"
+    finally:
+        release.set()
+        server.stop()
+
+
+def test_ipc_cache_dir_is_private(tmp_path):
+    """A socket parent named vnpatchmanager becomes mode 0700. Its parent does not."""
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    outer.chmod(0o755)
+    cache = outer / "vnpatchmanager"
+    cache.mkdir()
+    cache.chmod(0o755)
+    outer_mode = tmp_path.stat().st_mode & 0o777
+    sock_path = cache / "vnpm.sock"
+    service = MagicMock()
+    service.get_status.return_value = {"status": "ok"}
+    server = IPCServer(service=service, socket_path=sock_path)
+    server.start(background=True)
+    deadline = time.monotonic() + 2
+    while not sock_path.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    try:
+        assert cache.stat().st_mode & 0o777 == 0o700
+        assert sock_path.stat().st_mode & 0o777 == 0o600
+        assert outer.stat().st_mode & 0o777 == 0o755
+        assert (tmp_path.stat().st_mode & 0o777) == outer_mode
+        assert VNPMClient(socket_path=sock_path).get_status()["status"] == "ok"
+    finally:
+        server.stop()
+
+
+def test_ipc_logs_socket_chmod_failure(tmp_path, caplog):
+    """A failed socket chmod is logged and the server still answers."""
+    cache = tmp_path / "vnpatchmanager"
+    cache.mkdir()
+    cache.chmod(0o755)
+    sock_path = cache / "vnpm.sock"
+    service = MagicMock()
+    service.get_status.return_value = {"status": "ok"}
+    server = IPCServer(service=service, socket_path=sock_path)
+    real_chmod = os.chmod
+
+    def flaky(path, mode):
+        if Path(path) == sock_path:
+            raise OSError("chmod denied")
+        return real_chmod(path, mode)
+
+    with caplog.at_level(logging.WARNING, logger="vnpatchmanager.ipc_service"):
+        with patch("vnpatchmanager.ipc_service.os.chmod", side_effect=flaky):
+            server.start(background=True)
+        deadline = time.monotonic() + 2
+        while not sock_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        try:
+            assert VNPMClient(socket_path=sock_path).get_status()["status"] == "ok"
+        finally:
+            server.stop()
+    assert cache.stat().st_mode & 0o777 == 0o700
+    assert any(
+        "0600" in record.message and str(sock_path) in record.message
+        for record in caplog.records
+    )
 
 
 def test_decky_plugin_methods_return_job_tickets():

@@ -3,7 +3,7 @@ import logging
 from pathlib import Path
 from typing import Optional, Any
 from PIL import Image, ImageDraw, ImageOps
-from .utils import is_mocked
+from .utils import ensure_private_cache_dir, is_mocked
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +22,7 @@ class CoverArtManager:
         steamgriddb_client: Optional[Any] = None,
     ):
         self.cache_dir = cache_dir or self.CACHE_DIR
+        ensure_private_cache_dir(self.cache_dir.parent)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._image_cache = {}
         self._fallback_cache = {}

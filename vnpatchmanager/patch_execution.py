@@ -13,6 +13,7 @@ from .steam_scanner import SteamScanner
 from .backup_manager import BackupManager
 from .exceptions import BackupError, PatchSecurityError, PatchExtractionError, ProtonExecutionError
 from .types import GameData, PatchData
+from .utils import ensure_private_cache_dir
 
 logger = logging.getLogger(__name__)
 
@@ -1056,6 +1057,7 @@ class PatchExecutionEngine:
             # The game shadow above stays a sibling of the install so the final
             # rename stays on one filesystem.
             log_callback("Staging patch files to a local temporary folder...")
+            ensure_private_cache_dir(PATCH_SOURCE_ROOT.parent)
             PATCH_SOURCE_ROOT.mkdir(parents=True, exist_ok=True)
             os.chmod(PATCH_SOURCE_ROOT, 0o700)
             temp_dir = tempfile.mkdtemp(prefix=f"vnpatch_{app_id}_", dir=PATCH_SOURCE_ROOT)

@@ -1692,7 +1692,11 @@ def test_apply_patch_stages_sources_under_cache_root(temp_config_dir, tmp_path):
     import vnpatchmanager.patch_execution as patch_execution
 
     cm, game_dir, source_dir, game_data = _prepare_local_patch(tmp_path)
-    cache_root = tmp_path / "cache-sources"
+    outer_mode = tmp_path.stat().st_mode & 0o777
+    parent = tmp_path / "vnpatchmanager"
+    parent.mkdir()
+    parent.chmod(0o755)
+    cache_root = parent / "patch-sources"
     recorded = []
     real_mkdtemp = tempfile.mkdtemp
 
@@ -1718,6 +1722,8 @@ def test_apply_patch_stages_sources_under_cache_root(temp_config_dir, tmp_path):
     assert cache_root.exists()
     assert list(cache_root.iterdir()) == []
     assert cache_root.stat().st_mode & 0o777 == 0o700
+    assert parent.stat().st_mode & 0o777 == 0o700
+    assert (tmp_path.stat().st_mode & 0o777) == outer_mode
 
 
 def test_get_patch_status_skips_escaped_destination(tmp_path):

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The daemon accepts at most 64 waiting jobs. A further long call fails with `job queue is full` and is not stored. The job already running does not take one of those slots.
+- `~/.cache/vnpatchmanager` is mode `0700`. If the daemon cannot set the socket to mode `0600`, it logs the failure and keeps listening.
 - `uv.lock` pins the runtime dependencies and the dev extra. `./start.sh` and `./install.sh` still install the runtime ranges without uv. CI rejects a stale lock and installs the locked dev set.
 - mypy checks `patch_execution`, `backup_manager`, `ipc_service`, and `patch_repository`. A patch with no source directory fails before the game tree is cloned. A missing patch app id uses the game record's app id.
 - `7z` listings stop after 5 minutes and extracts after 15. An archive or unpacked tree over 100,000 files or 32 GiB is refused. The next apply removes a leftover `.vnpm-stage-*` directory beside that install. Backup creation logs its progress and the final file count.

@@ -25,6 +25,7 @@ from .codec_fixer import CodecFixer
 from .install_lock import install_lock
 from .vndb_scanner import VNDBScanner
 from .types import GameData, PatchData, ScanGameSummary
+from .utils import ensure_private_cache_dir
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ _JOB_METHODS = frozenset({
     "fix_codecs",
 })
 _FINISHED_JOB_CAP = 64
+_INCOMING_JOB_CAP = 64
 
 
 class VNPMService:
@@ -384,7 +386,7 @@ class IPCServer:
 
     def start(self, background: bool = False):
         """Starts the socket server listening for connections."""
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_cache_dir(self.socket_path.parent)
         if self.socket_path.exists():
             try:
                 self.socket_path.unlink()
@@ -395,11 +397,11 @@ class IPCServer:
         server_sock.bind(str(self.socket_path))
         server_sock.listen(5)
         self._server_sock = server_sock
-        # 0o600 permissions so only local user can invoke
+        # 0o600 permissions so only the local user can invoke.
         try:
             os.chmod(self.socket_path, 0o600)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("Could not set %s to mode 0600: %s", self.socket_path, exc)
 
         self._accepting = True
         self._worker = threading.Thread(target=self._worker_loop, name="VNPMJobQueue", daemon=True)
@@ -508,6 +510,9 @@ class IPCServer:
             "params": dict(params),
         }
         with self._jobs_lock:
+            queued = sum(1 for item in self._jobs.values() if item["status"] == "queued")
+            if queued >= _INCOMING_JOB_CAP:
+                raise RuntimeError("job queue is full")
             self._jobs[job_id] = record
             self._job_order.append(job_id)
         self._work.put(job_id)
