@@ -503,6 +503,27 @@ class PatchExecutionEngine:
         return False
 
     @staticmethod
+    def _proton_library_root(raw: object) -> Path:
+        """Absolute Steam library that contains ``steamapps/compatdata``.
+
+        An empty string becomes ``Path(".")``, which is not absolute. Refuse
+        that and any other relative value before Proton starts. Do not
+        resolve a relative path against the current directory.
+        """
+        if isinstance(raw, Path):
+            library = raw
+        elif isinstance(raw, str) and raw.strip():
+            library = Path(raw)
+        else:
+            library = None
+        if library is None or not library.is_absolute():
+            raise ProtonExecutionError(
+                "Proton needs an absolute Steam library path. "
+                "A missing or relative library_path is refused."
+            )
+        return library
+
+    @staticmethod
     def _find_proton_executable(library_path: Optional[Union[str, Path]] = None) -> Optional[Path]:
         """
         Attempts to find a Proton installation across:
@@ -934,7 +955,6 @@ class PatchExecutionEngine:
         """Applies the patch logic based on the 'actions' from patch.json"""
         app_id = patch_data.get('steam_app_id')
         install_dir = Path(game_data['path'])
-        library_path = Path(game_data['library_path'])
         source_dir = patch_data.get('patch_source_dir')
         mode = config_manager.config.get('mode')
         actions = patch_data.get('actions', [])
@@ -1112,6 +1132,9 @@ class PatchExecutionEngine:
                     PatchExecutionEngine._merge_tree(extract_tmp, dest_path)
 
                 elif action_type == 'run_proton_executable':
+                    library_path = PatchExecutionEngine._proton_library_root(
+                        game_data.get("library_path")
+                    )
                     exe_file = working_source / action.get('source', '')
 
                     # 1. Safety Check: Verify the file actually exists before letting Wine crash
@@ -1181,7 +1204,10 @@ class PatchExecutionEngine:
                 "game_name": game_data['name'],
                 "applied_timestamp": time.time(),
                 "status": "success",
-                "actions_applied": len(actions)
+                "actions_applied": len(actions),
+                "proton_action_ran": any(
+                    action.get("type") == "run_proton_executable" for action in actions
+                ),
             }
             with open(tracking_file, 'w') as f:
                 json.dump(metadata, f)

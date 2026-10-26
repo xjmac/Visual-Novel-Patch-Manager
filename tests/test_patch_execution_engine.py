@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 import pytest
 from vnpatchmanager import PatchExecutionEngine, ConfigManager, SteamScanner, BackupManager
+from vnpatchmanager.exceptions import ProtonExecutionError
 from vnpatchmanager.patch_execution import resolve_tool
 
 
@@ -192,6 +193,7 @@ def test_apply_patch_copy_file_and_dir_local(temp_config_dir, mock_steam_structu
     assert meta["steam_app_id"] == 900001
     assert meta["status"] == "success"
     assert meta["actions_applied"] == 2
+    assert meta["proton_action_ran"] is False
 
     # Verify backup was automatically created in .backup
     assert BackupManager.has_backup(game_path)
@@ -364,6 +366,9 @@ def test_apply_patch_run_proton_executable_success(temp_config_dir, mock_steam_s
     assert executed_env["STEAM_COMPAT_APP_ID"] == "900001"
     assert executed_env["STEAM_COMPAT_DATA_PATH"] == str(mock_steam_structure["steam_root"] / "steamapps" / "compatdata" / "900001")
     assert executed_env["WINEPREFIX"] == str(mock_steam_structure["steam_root"] / "steamapps" / "compatdata" / "900001" / "pfx")
+    with open(live_game / ".patch_applied.json", "r") as f:
+        proton_meta = json.load(f)
+    assert proton_meta["proton_action_ran"] is True
 
     # Assert CWD is the directory containing the exe in the staged temp dir
     assert "vnpatch_900001" in str(executed_cwd)
@@ -388,6 +393,59 @@ def test_apply_patch_run_proton_executable_failure_exit_code(temp_config_dir, mo
         with pytest.raises(Exception) as exc_info:
             PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
         assert "Proton executable failed with code 255" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("library_path", ["", "Steam", None])
+def test_apply_patch_proton_refuses_relative_library_path(
+    temp_config_dir, mock_steam_structure, mock_patch_repo, library_path
+):
+    cm = ConfigManager()
+    cm.config["mode"] = "local"
+
+    game_data = {
+        "name": mock_steam_structure["game1"]["name"],
+        "path": mock_steam_structure["game1"]["path"],
+    }
+    if library_path is not None:
+        game_data["library_path"] = library_path
+    patch_data = mock_patch_repo["patch3_manifest"].copy()
+    patch_data["steam_app_id"] = 900001
+    patch_data["patch_source_dir"] = str(mock_patch_repo["patch3_dir"])
+
+    live_game = Path(mock_steam_structure["game1"]["path"])
+    before = (live_game / "game.exe").read_text()
+
+    with patch("subprocess.run") as mock_run, \
+         patch.object(SteamScanner, "get_steam_root", return_value=mock_steam_structure["steam_root"]):
+        with pytest.raises(ProtonExecutionError, match="absolute Steam library path"):
+            PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+
+    mock_run.assert_not_called()
+    assert (live_game / "game.exe").read_text() == before
+    assert not (live_game / ".patch_applied.json").exists()
+    assert not (live_game / ".backup").exists()
+
+
+def test_apply_patch_copy_file_allows_empty_library_path(temp_config_dir, mock_steam_structure, mock_patch_repo):
+    cm = ConfigManager()
+    cm.config["mode"] = "local"
+
+    game_data = {
+        "name": mock_steam_structure["game1"]["name"],
+        "path": mock_steam_structure["game1"]["path"],
+        "library_path": "",
+    }
+    patch_data = mock_patch_repo["patch1_manifest"].copy()
+    patch_data["patch_source_dir"] = str(mock_patch_repo["patch1_dir"])
+
+    success = PatchExecutionEngine.apply_patch(game_data, patch_data, cm, lambda m: None)
+    assert success is True
+
+    game_path = mock_steam_structure["game1"]["path"]
+    assert (game_path / "update.xp3").read_text() == "patch content xp3"
+    with open(game_path / ".patch_applied.json", "r") as f:
+        meta = json.load(f)
+    assert meta["proton_action_ran"] is False
 
 
 def test_apply_patch_run_proton_missing_proton(temp_config_dir, mock_steam_structure, mock_patch_repo):
