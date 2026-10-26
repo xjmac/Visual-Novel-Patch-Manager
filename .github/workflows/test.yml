@@ -44,6 +44,9 @@ jobs:
       run: |
         ruff check vnpatchmanager/ tests/ decky-plugin/
 
+    - name: Typecheck core modules
+      run: mypy
+
     - name: Run tests with coverage
       run: |
         sudo apt-get update

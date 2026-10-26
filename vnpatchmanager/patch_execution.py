@@ -397,9 +397,9 @@ class PatchExecutionEngine:
         PatchExecutionEngine._reject_declared_bounds(file_count, total_bytes, archive.name)
 
     @staticmethod
-    def _snapshot_cache_files(cache_root: Path) -> set:
+    def _snapshot_cache_files(cache_root: Path) -> set[str]:
         """Resolved paths of regular files already under the patch-source cache."""
-        found = set()
+        found: set[str] = set()
         if not cache_root.exists():
             return found
         for root, _dirs, files in os.walk(cache_root, followlinks=False):
@@ -1016,9 +1016,15 @@ class PatchExecutionEngine:
         log_callback: Callable[[str], None],
     ) -> bool:
         """Applies the patch logic based on the 'actions' from patch.json"""
-        app_id = patch_data.get('steam_app_id')
+        raw_app_id = patch_data.get('steam_app_id')
+        if isinstance(raw_app_id, (str, int)):
+            app_id: Union[str, int] = raw_app_id
+        else:
+            app_id = str(game_data.get('steam_app_id') or "")
         install_dir = Path(game_data['path'])
         source_dir = patch_data.get('patch_source_dir')
+        if not isinstance(source_dir, str) or not source_dir:
+            raise BackupError("Patch source directory is missing")
         mode = config_manager.config.get('mode')
         actions = patch_data.get('actions', [])
 

@@ -3,7 +3,7 @@ import json
 import re
 import logging
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, cast
 
 from .types import PatchData
 from .utils import extract_part_numbers, find_database_file as _find_db
@@ -22,14 +22,14 @@ class PatchRepository:
     BUNDLED_DB_PATH = Path(__file__).parent.parent / "vndb_steam_database.json"
 
     @classmethod
-    def find_database_file(cls, explicit_path: Path = None) -> Path:
+    def find_database_file(cls, explicit_path: Optional[Path] = None) -> Path:
         return _find_db(explicit_path)
 
-    def __init__(self, config_manager, bundled_db_path: Path = None):
+    def __init__(self, config_manager, bundled_db_path: Optional[Path] = None):
         self.cm = config_manager
         self.bundled_db_path = bundled_db_path or self.find_database_file()
         self.available_patches: Dict[str, PatchData] = {}
-        self._title_map = None
+        self._title_map: Optional[Dict[str, tuple[str, str]]] = None
         self._blank_local_logged = False
 
     ROMAN_NUMERAL_MAP = {
@@ -62,11 +62,11 @@ class PatchRepository:
         t = re.sub(r"\s+", " ", t).strip()
         return t
 
-    def _get_title_map(self) -> dict:
+    def _get_title_map(self) -> Dict[str, tuple[str, str]]:
         if self._title_map is not None:
             return self._title_map
 
-        title_map = {}
+        title_map: Dict[str, tuple[str, str]] = {}
 
         def _add_title(t_str: str, aid_val: str, v_name: str, overwrite: bool = False):
             if not t_str:
@@ -140,7 +140,7 @@ class PatchRepository:
         ]
         return self._title_map
 
-    def match_title_to_app_id(self, query: str) -> tuple[str, str]:
+    def match_title_to_app_id(self, query: str) -> tuple[Optional[str], Optional[str]]:
         """Matches a folder or archive name to a Steam AppID and title."""
         title_map = self._get_title_map()
         if not title_map or not query:
@@ -232,7 +232,7 @@ class PatchRepository:
         key = str(app_id)
         if key in self.available_patches:
             return
-        self.available_patches[key] = record
+        self.available_patches[key] = cast(PatchData, record)
 
     def _match_readme_or_name(self, readme_candidates, fallback: str):
         for cand in readme_candidates:
@@ -400,8 +400,8 @@ class _LocalPatchSource:
         logger.debug(f"Error listing local directory {path}: {exc}")
 
     def list_children(self, path: Path):
-        files = []
-        subdirs = []
+        files: list[str] = []
+        subdirs: list[tuple[str, Optional[Path]]] = []
         with os.scandir(path) as entries:
             for entry in entries:
                 try:

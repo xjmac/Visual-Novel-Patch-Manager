@@ -158,7 +158,7 @@ Visual-Novel-Patch-Manager/
 
 `./start.sh` creates `.venv` and installs runtime packages from `requirements.txt`. That environment does not include pytest. `./install.sh` uses `~/.local/share/vnpm/venv` and also does not include pytest.
 
-Install the `dev` extra (pytest, pytest-cov, and ruff), then run the suite with the same interpreter. Python 3.10 through 3.14 are supported. CustomTkinter tests need a display; on a headless machine, `xvfb-run` provides one. CI on Ubuntu 24.04 installs the locked dev set from `uv.lock`, runs this suite for Python 3.10 through 3.14, and checks `vnpatchmanager/`, `tests/`, and `decky-plugin/` with Ruff rules `E`, `F`, and `W`:
+Install the `dev` extra (pytest, pytest-cov, ruff, and mypy), then run the suite with the same interpreter. Python 3.10 through 3.14 are supported. CustomTkinter tests need a display; on a headless machine, `xvfb-run` provides one. CI on Ubuntu 24.04 installs the locked dev set from `uv.lock`, runs this suite for Python 3.10 through 3.14, checks `vnpatchmanager/`, `tests/`, and `decky-plugin/` with Ruff rules `E`, `F`, and `W`, and runs mypy on `patch_execution`, `backup_manager`, `ipc_service`, and `patch_repository`:
 
 ```bash
 python -m pip install -e ".[dev]"

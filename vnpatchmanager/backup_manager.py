@@ -320,6 +320,7 @@ class BackupManager:
                         logger.warning(f"Cannot hash patch file {p_full}: {e}")
 
         detected_collisions = []
+        files_manifest: Dict[str, Dict[str, Union[str, int]]] = {}
         manifest_data = {
             "timestamp": now,
             "iso_timestamp": iso_str,
@@ -327,7 +328,7 @@ class BackupManager:
             "game_name": game_name,
             "is_clean_original": True,
             "detected_collisions": [],
-            "files": {}
+            "files": files_manifest,
         }
 
         # Recursively scan original files
@@ -358,11 +359,11 @@ class BackupManager:
                 dst_backup_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(full_file_path, dst_backup_file)
 
-                manifest_data["files"][rel_path_str] = {
+                files_manifest[rel_path_str] = {
                     "sha256": sha256_hash,
                     "size": file_size
                 }
-                copied = len(manifest_data["files"])
+                copied = len(files_manifest)
                 if copied % BackupManager._BACKUP_PROGRESS_INTERVAL == 0:
                     logger.info("Backup progress for %s: %s files", game_name, copied)
                     if log_callback:
@@ -378,7 +379,7 @@ class BackupManager:
         with open(manifest_file, "w") as f:
             json.dump(manifest_data, f, indent=4)
 
-        file_count = len(manifest_data["files"])
+        file_count = len(files_manifest)
         logger.info("Backup complete for %s: %s files", game_name, file_count)
         if log_callback:
             log_callback(f"Backup complete: {file_count} files cataloged.")

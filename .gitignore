@@ -16,6 +16,7 @@ venv/
 coverage.json
 htmlcov/
 .ruff_cache/
+.mypy_cache/
 
 # Standalone Runtimes & Archives
 .python/

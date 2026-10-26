@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, cast
 
 from .version import APP_NAME, APP_VERSION
 from .config_manager import ConfigManager
@@ -150,7 +150,7 @@ class VNPMService:
         all_games.update(owned_steam)
         all_games.update(installed_steam)
 
-        summary = {}
+        summary: Dict[str, ScanGameSummary] = {}
         for raw_id, gdata in all_games.items():
             app_id = str(raw_id)
             if not app_id or app_id == "0":
@@ -199,21 +199,22 @@ class VNPMService:
 
     def _engine_game(self, gdata: ScanGameSummary, app_id: str) -> GameData:
         """Game dict the engines accept, using the scanned library root."""
-        return {
+        game: GameData = {
             "name": gdata.get("name", "Unknown"),
             "path": str(gdata.get("path") or ""),
-            "library_path": self._library_path_value(gdata),
+            "library_path": self._library_path_value(cast(Dict[str, Any], gdata)),
             "is_non_steam": gdata.get("is_non_steam", False),
             "steam_app_id": str(gdata.get("steam_app_id") or app_id or ""),
             "is_installed": gdata.get("is_installed", True),
         }
+        return game
 
     def _use_provided_game(self, game_data: GameData) -> GameData:
         """Copy a caller-supplied game record and fill a missing library root."""
         resolved = dict(game_data)
         if resolved.get("library_path") in (None, ""):
             resolved["library_path"] = ""
-        return resolved
+        return cast(GameData, resolved)
 
     def _scanned_game(self, app_id: str) -> Optional[GameData]:
         games = self.scan_games()
@@ -373,8 +374,8 @@ class IPCServer:
         self.socket_path = socket_path or DEFAULT_SOCKET_PATH
         self.running = False
         self._accepting = False
-        self._server_sock = None
-        self._thread = None
+        self._server_sock: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._job_order: list[str] = []
         self._jobs_lock = threading.Lock()
@@ -390,9 +391,10 @@ class IPCServer:
             except OSError:
                 pass
 
-        self._server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._server_sock.bind(str(self.socket_path))
-        self._server_sock.listen(5)
+        server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server_sock.bind(str(self.socket_path))
+        server_sock.listen(5)
+        self._server_sock = server_sock
         # 0o600 permissions so only local user can invoke
         try:
             os.chmod(self.socket_path, 0o600)
@@ -406,8 +408,9 @@ class IPCServer:
         logger.info(f"VNPM IPC server listening on {self.socket_path}")
 
         if background:
-            self._thread = threading.Thread(target=self._accept_loop, daemon=True)
-            self._thread.start()
+            thread = threading.Thread(target=self._accept_loop, daemon=True)
+            thread.start()
+            self._thread = thread
         else:
             self._accept_loop()
 
@@ -470,6 +473,7 @@ class IPCServer:
         try:
             if not isinstance(params, dict):
                 params = {}
+            res: Any
             if method == "get_status":
                 res = self.service.get_status()
             elif method in _JOB_METHODS:
@@ -494,7 +498,7 @@ class IPCServer:
         if not self._accepting:
             raise RuntimeError("server is stopping")
         job_id = uuid.uuid4().hex
-        record = {
+        record: Dict[str, Any] = {
             "job_id": job_id,
             "method": method,
             "status": "queued",
@@ -554,7 +558,13 @@ class IPCServer:
             self._trim_finished_locked()
 
     def _call_service(self, method: str, params: Dict[str, Any], log: Callable[[str], None]) -> Any:
-        app_id = params.get("app_id")
+        raw_app_id = params.get("app_id")
+        if isinstance(raw_app_id, str):
+            app_id = raw_app_id
+        elif raw_app_id is None:
+            app_id = ""
+        else:
+            app_id = str(raw_app_id)
         if method == "scan_games":
             return self.service.scan_games()
         if method == "apply_patch":
