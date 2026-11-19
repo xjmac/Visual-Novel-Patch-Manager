@@ -1,5 +1,8 @@
 """Shared library status words for cards, filters, and the game page."""
 
+from typing import Dict
+
+from ..types import LibraryStatusInfo
 from .theme import (
     COLOR_STATUS_BACKUP,
     COLOR_STATUS_MISSING,
@@ -8,7 +11,7 @@ from .theme import (
     COLOR_STATUS_READY,
 )
 
-_COLORS = {
+_COLORS: Dict[str, str] = {
     "Patched": COLOR_STATUS_PATCHED,
     "Ready": COLOR_STATUS_READY,
     "Missing": COLOR_STATUS_MISSING,
@@ -17,7 +20,7 @@ _COLORS = {
 }
 
 
-def status_word(status_info: dict) -> str:
+def status_word(status_info: LibraryStatusInfo) -> str:
     """One word for a game: Patched, Ready, Missing, Backup, or Clean."""
     if not status_info:
         return "Clean"
@@ -32,10 +35,10 @@ def status_word(status_info: dict) -> str:
     return "Clean"
 
 
-def status_color(status_info: dict) -> str:
+def status_color(status_info: LibraryStatusInfo) -> str:
     return _COLORS[status_word(status_info)]
 
 
-def show_backup_mark(status_info: dict) -> bool:
+def show_backup_mark(status_info: LibraryStatusInfo) -> bool:
     """A clean backup sits beside Patched or Ready instead of replacing that word."""
     return bool(status_info.get("has_clean_backup")) and status_word(status_info) in ("Patched", "Ready")

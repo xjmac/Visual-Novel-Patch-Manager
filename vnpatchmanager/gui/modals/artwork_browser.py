@@ -7,9 +7,11 @@ import logging
 import threading
 from pathlib import Path
 from tkinter import filedialog
+from typing import Any
 from PIL import Image, ImageSequence
 import customtkinter as ctk
 
+from ...types import LibraryGame
 from ...controller_manager import (
     ACTION_UP,
     ACTION_DOWN,
@@ -39,10 +41,11 @@ from ..constants import (
 logger = logging.getLogger(__name__)
 
 
-def show_artwork_browser_modal(app, app_id: str, game_data: dict):
+def show_artwork_browser_modal(app: Any, app_id: str, game_data: LibraryGame):
     """Opens an interactive artwork browser modal to choose Capsule, Wide Header, Hero, Logo, or Icon."""
+    game_name = game_data.get("name", "")
     modal = ctk.CTkToplevel(app)
-    modal.title(f"Visual Artwork Browser - {game_data['name']}")
+    modal.title(f"Visual Artwork Browser - {game_name}")
     modal.geometry("820x620")
     modal.configure(fg_color=COLOR_MODAL_CANVAS)
     modal.transient(app)
@@ -60,7 +63,7 @@ def show_artwork_browser_modal(app, app_id: str, game_data: dict):
 
     ctk.CTkLabel(
         header_frame,
-        text=f"🎨 Artwork Browser: {game_data['name']}",
+        text=f"🎨 Artwork Browser: {game_name}",
         font=ctk.CTkFont(size=16, weight="bold"),
         text_color=COLOR_TEXT_WHITE,
     ).pack(side="left", padx=16, pady=12)
@@ -436,7 +439,7 @@ def show_artwork_browser_modal(app, app_id: str, game_data: dict):
                             text=f"✅ Successfully applied {asset_type} artwork!", text_color=COLOR_STATUS_GREEN
                         )
                         app.lbl_status.configure(
-                            text=f"✅ Updated {asset_type} artwork for {game_data['name']}.", text_color=COLOR_STATUS_GREEN
+                            text=f"✅ Updated {asset_type} artwork for {game_name}.", text_color=COLOR_STATUS_GREEN
                         )
                     app.run_on_main_thread(_refresh_app_ui)
                 else:
@@ -457,7 +460,7 @@ def show_artwork_browser_modal(app, app_id: str, game_data: dict):
     def _on_local_file_upload():
         chosen = filedialog.askopenfilename(
             parent=modal,
-            title=f"Select Local Image for {game_data['name']}",
+            title=f"Select Local Image for {game_name}",
             filetypes=[("Image Files", "*.png *.jpg *.jpeg *.webp *.bmp"), ("All Files", "*.*")],
         )
         if not chosen:
@@ -501,7 +504,7 @@ def show_artwork_browser_modal(app, app_id: str, game_data: dict):
                 if app_id.isdigit() and int(app_id) < 2147483647:
                     sgdb_game_id = app.steamgriddb_client.get_game_by_steam_appid(app_id)
                 if not sgdb_game_id:
-                    search_res = app.steamgriddb_client.search_games(game_data["name"])
+                    search_res = app.steamgriddb_client.search_games(game_name)
                     if search_res:
                         sgdb_game_id = search_res[0].get("id")
 
@@ -513,7 +516,7 @@ def show_artwork_browser_modal(app, app_id: str, game_data: dict):
             # 2. Add fallback assets from VNDB and Steam CDN
             fallbacks = app.steamgriddb_client.get_fallback_assets(
                 app_id=app_id,
-                game_name=game_data["name"],
+                game_name=game_name,
                 asset_type=curr_type,
                 vndb_meta=game_data.get("vndb"),
             )

@@ -1,15 +1,16 @@
 """Small monochrome icons drawn with Pillow so the Deck and the desktop match."""
 
 import math
+from typing import Dict, Tuple
 
 from PIL import Image, ImageDraw
 import customtkinter as ctk
 
-_pil_cache: dict = {}
+_pil_cache: Dict[Tuple[str, int], Image.Image] = {}
 _INK = (248, 250, 252, 255)
 
 
-def icon(name: str, size: int = 20):
+def icon(name: str, size: int = 20) -> ctk.CTkImage:
     """Return a CTkImage for the current Tk interpreter. PIL bitmaps are cached."""
     key = (name, size)
     image = _pil_cache.get(key)

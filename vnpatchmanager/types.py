@@ -37,6 +37,12 @@ class VNInfo(TypedDict, total=False):
     tags: List[str]
     has_18plus_en_patch: bool
     patch_releases: List[Dict[str, Any]]
+    steam_title: str
+    vn_title: str
+    vndb_url: str
+    is_vn: bool
+    released: Optional[str]
+    length_str: str
 
 
 class GameData(TypedDict, total=False):
@@ -72,3 +78,44 @@ class ScanGameSummary(TypedDict, total=False):
     vndb_rating: Optional[float]
     developer: Optional[str]
     released: Optional[str]
+
+
+class LibraryStatusInfo(TypedDict, total=False):
+    """Card and game-page status computed by the desktop window."""
+
+    is_installed: bool
+    is_patched: bool
+    has_backup: bool
+    has_clean_backup: bool
+    has_local_patch: bool
+    has_vndb_18_patch: bool
+    is_non_steam: bool
+    rating: Optional[float]
+    vn_info: VNInfo
+    patch_info: Optional[PatchData]
+    search_haystack: str
+    status_word: str
+    status_text: str
+    status_color: str
+    show_backup_mark: bool
+    status_priority: int
+
+
+class LibraryGame(TypedDict, total=False):
+    """One desktop-library row. This is not a ScanGameSummary record."""
+
+    name: str
+    path: Union[str, Path]
+    library_path: Union[str, Path]
+    is_installed: bool
+    is_non_steam: bool
+    appid: str
+    steam_app_id: str
+    has_backup: bool
+    is_clean: bool
+    has_patch: bool
+    is_patched: bool
+    patch_data: Optional[PatchData]
+    vn_info: Optional[VNInfo]
+    vndb: VNInfo
+    status_info: LibraryStatusInfo

@@ -4,13 +4,17 @@ Library toolbar, filtering, sorting, and poster/list rendering.
 
 import logging
 import webbrowser
+from typing import Dict
+
 import customtkinter as ctk
 
+from ..types import LibraryGame, LibraryStatusInfo
 from .constants import (
     FILTER_LABELS,
     FILTER_ORDER,
     SORT_ORDER,
 )
+from .mixin_host import MixinHost
 from .status import status_word
 from .theme import (
     COLOR_BORDER_2,
@@ -45,7 +49,7 @@ _LEGACY_SORTS = {
 }
 
 
-class GamesTabMixin:
+class GamesTabMixin(MixinHost):
     """Library chips, search filtering, and poster or list rendering."""
 
     def _canonical_filter(self) -> str:
@@ -318,7 +322,7 @@ class GamesTabMixin:
                     pass
             self._resize_job = self.after(150, self._apply_filters_and_render)
 
-    def open_game_detail(self, app_id: str, game_data: dict):
+    def open_game_detail(self, app_id: str, game_data: LibraryGame):
         """Opens the in-window game page for a library card."""
         status_info = self._get_game_status_info(app_id, game_data)
         return self._open_game_page(app_id, game_data, status_info)
@@ -332,13 +336,13 @@ class GamesTabMixin:
                 pass
         self._search_debounce_job = self.after(60, self._apply_filters_and_render)
 
-    def _populate_game_list(self, supported_games: dict):
+    def _populate_game_list(self, supported_games: Dict[str, LibraryGame]):
         """Stores a scan result and renders it."""
         self._all_supported_games = supported_games
         self._hide_empty_folder()
         self._apply_filters_and_render()
 
-    def _filter_matches(self, status_info: dict, active: str) -> bool:
+    def _filter_matches(self, status_info: LibraryStatusInfo, active: str) -> bool:
         if active in ("all", "All", ""):
             return True
         if active == "Patch Available":
@@ -391,11 +395,11 @@ class GamesTabMixin:
         for app_id, game_data in self._all_supported_games.items():
             status_info = game_data.get("status_info") or self._compute_status_info(app_id, game_data)
             game_data["status_info"] = status_info
-            if status_info["is_patched"]:
+            if status_info.get("is_patched"):
                 total_patched += 1
-            if status_info["has_local_patch"]:
+            if status_info.get("has_local_patch"):
                 total_local_available += 1
-            elif status_info["has_vndb_18_patch"]:
+            elif status_info.get("has_vndb_18_patch"):
                 total_missing_18 += 1
             if not self._filter_matches(status_info, active_filter):
                 continue
@@ -462,7 +466,7 @@ class GamesTabMixin:
             self._render_poster_view(sorted_games)
         self.lbl_status.configure(text=f"Showing {len(matched_games)} of {total_vns} Visual Novel(s).", text_color="gray")
 
-    def _render_poster_view(self, games_dict):
+    def _render_poster_view(self, games_dict: Dict[str, LibraryGame]):
         """Batch-renders a responsive poster grid."""
         try:
             curr_w = self.scrollable_games.winfo_width()
@@ -511,7 +515,7 @@ class GamesTabMixin:
 
         render_batch(0)
 
-    def _render_list_view(self, games_dict):
+    def _render_list_view(self, games_dict: Dict[str, LibraryGame]):
         """Batch-renders a single-column list."""
         self.scrollable_games.grid_columnconfigure(0, weight=1)
         self._poster_col_count = 1
@@ -537,7 +541,7 @@ class GamesTabMixin:
 
         render_batch(0)
 
-    def _run_card_primary(self, app_id: str, game_data: dict):
+    def _run_card_primary(self, app_id: str, game_data: LibraryGame):
         """X on a card: apply, re-apply, or open VNDB. Clean cards do nothing noisy."""
         status_info = self._get_game_status_info(app_id, game_data)
         word = status_info.get("status_word") or status_word(status_info)

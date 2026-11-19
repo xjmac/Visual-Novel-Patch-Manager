@@ -3,57 +3,66 @@ Game card layout, status calculation, and list rows for VNPM.
 """
 
 import logging
+from typing import Any, Dict, cast
+
 import customtkinter as ctk
 
 from ..backup_manager import BackupManager
 from ..patch_execution import PatchExecutionEngine
+from ..types import LibraryGame, LibraryStatusInfo, PatchData, VNInfo
 from .constants import (
     COLOR_SURFACE_BORDER,
     COLOR_TEXT_MUTED,
     COLOR_TEXT_WHITE,
 )
+from .mixin_host import MixinHost
 from .status import show_backup_mark, status_color, status_word
 from .theme import COLOR_ELEVATION_2, COLOR_STATUS_BACKUP
 
 logger = logging.getLogger(__name__)
 
 
-class GameCardMixin:
+class GameCardMixin(MixinHost):
     """Provides status calculation and compact list rows."""
 
-    def _compute_status_info(self, app_id: str, game_data: dict) -> dict:
+    def _compute_status_info(self, app_id: str, game_data: LibraryGame) -> LibraryStatusInfo:
         """Computes installation, patch, backup, and rating status for a game once and caches it."""
-        vn_info = game_data.get("vndb", {})
-        patch_info = self.repo.available_patches.get(app_id)
-        is_installed = bool(game_data.get("is_installed", True)) and bool(game_data.get("path"))
-        is_patched = is_installed and PatchExecutionEngine.get_patch_status(game_data["path"], patch_info, vn_info)
-        has_backup = is_installed and BackupManager.has_backup(game_data["path"])
-        has_clean_backup = is_installed and BackupManager.has_clean_backup(game_data["path"])
+        vn_info: VNInfo = game_data.get("vndb") or {}
+        patch_info: PatchData | None = self.repo.available_patches.get(app_id)
+        install_path = game_data.get("path")
+        is_installed = bool(game_data.get("is_installed", True)) and bool(install_path)
+        vn_payload = cast(Dict[str, Any], vn_info)
+        is_patched = bool(is_installed and install_path and PatchExecutionEngine.get_patch_status(install_path, patch_info, vn_payload))
+        has_backup = bool(is_installed and install_path and BackupManager.has_backup(install_path))
+        has_clean_backup = bool(is_installed and install_path and BackupManager.has_clean_backup(install_path))
         has_local_patch = app_id in self.repo.available_patches
-        has_vndb_18_patch = vn_info.get("has_18plus_en_patch", False)
+        has_vndb_18_patch = bool(vn_info.get("has_18plus_en_patch", False))
 
         cur_name = game_data.get("name", "")
         if not cur_name or cur_name.startswith("Steam App #"):
-            if vn_info.get("steam_title"):
-                game_data["name"] = vn_info["steam_title"]
-            elif vn_info.get("vn_title"):
-                game_data["name"] = vn_info["vn_title"]
-            elif patch_info and patch_info.get("game_name"):
-                game_data["name"] = patch_info["game_name"]
+            steam_title = vn_info.get("steam_title")
+            vn_title = vn_info.get("vn_title")
+            patch_name = patch_info.get("game_name") if patch_info else None
+            if steam_title:
+                game_data["name"] = steam_title
+            elif vn_title:
+                game_data["name"] = vn_title
+            elif patch_name:
+                game_data["name"] = patch_name
 
         name_str = game_data.get("name", "").lower()
         vn_title_str = vn_info.get("vn_title", "").lower()
         vn_id_str = vn_info.get("vn_id", "").lower()
         search_haystack = f"{name_str} {vn_title_str} {str(app_id)} {vn_id_str}".strip()
 
-        info = {
+        info: LibraryStatusInfo = {
             "is_installed": is_installed,
             "is_patched": is_patched,
             "has_backup": has_backup,
             "has_clean_backup": has_clean_backup,
             "has_local_patch": has_local_patch,
             "has_vndb_18_patch": has_vndb_18_patch,
-            "is_non_steam": game_data.get("is_non_steam", False),
+            "is_non_steam": bool(game_data.get("is_non_steam", False)),
             "rating": vn_info.get("rating"),
             "vn_info": vn_info,
             "patch_info": patch_info,
@@ -74,11 +83,11 @@ class GameCardMixin:
             info["status_priority"] = 3
         return info
 
-    def _get_game_status_info(self, app_id: str, game_data: dict) -> dict:
+    def _get_game_status_info(self, app_id: str, game_data: LibraryGame) -> LibraryStatusInfo:
         """Returns pre-computed status info or computes on demand."""
         return game_data.get("status_info") or self._compute_status_info(app_id, game_data)
 
-    def _refresh_banner(self, app_id: str):
+    def _refresh_banner(self, app_id: str) -> None:
         """Refreshes active banner widgets for a newly downloaded game cover."""
         app_id = str(app_id)
         if app_id in self._banner_widgets:
@@ -90,7 +99,7 @@ class GameCardMixin:
                 except Exception:
                     pass
 
-    def _create_list_row(self, parent, app_id: str, game_data: dict, row_idx: int) -> dict:
+    def _create_list_row(self, parent: Any, app_id: str, game_data: LibraryGame, row_idx: int) -> Dict[str, Any]:
         """One library row: cover, title, rating, and the shared status word."""
         status_info = self._get_game_status_info(app_id, game_data)
         card = ctk.CTkFrame(

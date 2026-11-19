@@ -22,10 +22,11 @@ Ruff is limited to rules `E`, `F`, and `W`:
 ruff check vnpatchmanager/ tests/ decky-plugin/
 ```
 
-mypy checks `patch_execution`, `backup_manager`, `ipc_service`, and `patch_repository`. The window and the other modules stay untyped:
+mypy checks `patch_execution`, `backup_manager`, `ipc_service`, and `patch_repository`. pyright checks the window, the cards, and the Decky plugin:
 
 ```bash
 mypy
+pyright
 ```
 
 CustomTkinter tests need a display. On a headless machine, `xvfb-run` provides one:

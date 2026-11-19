@@ -47,6 +47,9 @@ jobs:
     - name: Typecheck core modules
       run: mypy
 
+    - name: Typecheck window, cards, and Decky plugin
+      run: pyright
+
     - name: Run tests with coverage
       run: |
         sudo apt-get update

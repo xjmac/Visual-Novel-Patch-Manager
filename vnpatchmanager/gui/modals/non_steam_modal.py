@@ -6,6 +6,7 @@ import logging
 import threading
 from pathlib import Path
 from tkinter import filedialog
+from typing import Any
 import customtkinter as ctk
 
 from ...controller_manager import (
@@ -30,7 +31,7 @@ from ..constants import (
 logger = logging.getLogger(__name__)
 
 
-def show_add_non_steam_modal(app):
+def show_add_non_steam_modal(app: Any):
     """Opens a modal dialog to select and register a non-Steam visual novel into Steam."""
     modal = ctk.CTkToplevel(app)
     modal.title("Add Non-Steam Visual Novel")

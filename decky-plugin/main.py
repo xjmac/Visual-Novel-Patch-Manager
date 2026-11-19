@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, IO, Optional, TYPE_CHECKING, cast
 
 import fcntl
 
@@ -16,14 +16,16 @@ if str(_PLUGIN_DIR) not in sys.path:
 
 _DAEMON_WAIT_SECONDS = 5.0
 
-
-def _load_plugin_client():
-    """Import the sibling client after the plugin directory is on sys.path."""
+if TYPE_CHECKING:
     from ipc_client import PluginClient
-    return PluginClient
+else:
 
+    def _load_plugin_client():
+        """Import the sibling client after the plugin directory is on sys.path."""
+        from ipc_client import PluginClient
+        return PluginClient
 
-PluginClient = _load_plugin_client()
+    PluginClient = _load_plugin_client()
 
 logger = logging.getLogger("decky-vnpm")
 
@@ -85,13 +87,13 @@ class Plugin:
     """Decky Loader plugin backend. It speaks to the VNPM daemon over a UNIX socket."""
 
     def __init__(self) -> None:
-        self.client = None
+        self.client: Optional[PluginClient] = None
         self.log_line = ""
         self._restarted = False
-        self._install_proc: Optional[subprocess.Popen] = None
+        self._install_proc: Optional[subprocess.Popen[Any]] = None
         self._install_status = "idle"
         self._install_error = ""
-        self._install_log_handle = None
+        self._install_log_handle: Optional[IO[str]] = None
         self.install_script: Optional[Path] = None
 
     async def _main(self):
@@ -338,18 +340,18 @@ class Plugin:
         return {"success": True, "local_path": folder}
 
     async def get_status(self) -> Dict[str, Any]:
-        return self._call(lambda: self.client.get_status())
+        return self._call(lambda: cast(PluginClient, self.client).get_status())
 
     async def get_library_games(self) -> Dict[str, Any]:
         """Queue a library scan and return its job id. The panel polls get_job."""
-        return self._call(lambda: self.client.scan_games())
+        return self._call(lambda: cast(PluginClient, self.client).scan_games())
 
     async def get_job(self, job_id: str) -> Dict[str, Any]:
-        return self._call(lambda: self.client.get_job(job_id))
+        return self._call(lambda: cast(PluginClient, self.client).get_job(job_id))
 
     async def list_jobs(self) -> Dict[str, Any]:
         def read() -> Dict[str, Any]:
-            jobs = self.client.list_jobs()
+            jobs = cast(PluginClient, self.client).list_jobs()
             if not isinstance(jobs, list):
                 raise RuntimeError("Job list was not returned")
             return {"success": True, "jobs": jobs}
@@ -357,13 +359,13 @@ class Plugin:
         return self._call(read)
 
     async def apply_patch(self, app_id: str) -> Dict[str, Any]:
-        return self._call(lambda: self.client.apply_patch(app_id))
+        return self._call(lambda: cast(PluginClient, self.client).apply_patch(app_id))
 
     async def restore_backup(self, app_id: str) -> Dict[str, Any]:
-        return self._call(lambda: self.client.restore_backup(app_id))
+        return self._call(lambda: cast(PluginClient, self.client).restore_backup(app_id))
 
     async def restore_via_steam(self, app_id: str) -> Dict[str, Any]:
-        return self._call(lambda: self.client.restore_via_steam(app_id))
+        return self._call(lambda: cast(PluginClient, self.client).restore_via_steam(app_id))
 
     async def fix_codecs(self, app_id: str) -> Dict[str, Any]:
-        return self._call(lambda: self.client.fix_codecs(app_id))
+        return self._call(lambda: cast(PluginClient, self.client).fix_codecs(app_id))

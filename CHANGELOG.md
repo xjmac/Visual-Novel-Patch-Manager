@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- pyright checks the window, the cards, and the Decky plugin. mypy still checks `patch_execution`, `backup_manager`, `ipc_service`, and `patch_repository`.
 - The daemon accepts at most 64 waiting jobs. A further long call fails with `job queue is full` and is not stored. The job already running does not take one of those slots.
 - `~/.cache/vnpatchmanager` is mode `0700`. If the daemon cannot set the socket to mode `0600`, it logs the failure and keeps listening.
 - `uv.lock` pins the runtime dependencies and the dev extra. `./start.sh` and `./install.sh` still install the runtime ranges without uv. CI rejects a stale lock and installs the locked dev set.

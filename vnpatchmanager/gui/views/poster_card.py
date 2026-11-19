@@ -7,6 +7,8 @@ import logging
 from typing import Any, Callable, Dict
 import customtkinter as ctk
 
+from ...types import LibraryGame, LibraryStatusInfo
+
 from ..theme import (
     COLOR_BORDER_2,
     COLOR_ELEVATION_2,
@@ -24,10 +26,10 @@ logger = logging.getLogger(__name__)
 def create_poster_card(
     parent: Any,
     app_id: str,
-    game_data: Dict[str, Any],
-    status_info: Dict[str, Any],
+    game_data: LibraryGame,
+    status_info: LibraryStatusInfo,
     cover_manager: Any,
-    on_select: Callable[[str, Dict[str, Any]], None],
+    on_select: Callable[[str, LibraryGame], None],
     row_idx: int = 0,
     col_idx: int = 0,
 ) -> Dict[str, Any]:

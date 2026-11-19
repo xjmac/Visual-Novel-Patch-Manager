@@ -8,7 +8,7 @@ import logging
 import os
 import socket
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 try:
     import decky
@@ -78,7 +78,7 @@ class PluginClient:
     def get_job(self, job_id: str, timeout: float = 30.0) -> Dict[str, Any]:
         return self.call("get_job", {"job_id": job_id}, timeout=timeout)
 
-    def list_jobs(self, timeout: float = 30.0) -> list:
+    def list_jobs(self, timeout: float = 30.0) -> List[Any]:
         return self.call("list_jobs", timeout=timeout)
 
     def get_status(self) -> Dict[str, Any]:

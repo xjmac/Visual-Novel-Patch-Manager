@@ -17,6 +17,7 @@ coverage.json
 htmlcov/
 .ruff_cache/
 .mypy_cache/
+.pyright/
 
 # Standalone Runtimes & Archives
 .python/

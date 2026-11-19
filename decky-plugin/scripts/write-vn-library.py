@@ -4,6 +4,7 @@
 import json
 import sys
 from pathlib import Path
+from typing import Dict
 
 ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = ROOT / "vndb_steam_database.json"
@@ -14,7 +15,7 @@ EXCLUDED = ("8930", "22000")
 
 def main() -> int:
     database = json.loads(DB_PATH.read_text(encoding="utf-8"))
-    titles = {}
+    titles: Dict[str, str] = {}
     for app_id, entry in database.items():
         if not isinstance(entry, dict):
             continue

@@ -39,7 +39,7 @@ MODE_LOCAL_DISPLAY = "Local"
 MODE_SMB_DISPLAY = "Network"
 
 FILTER_ORDER = ["all", "ready", "patched", "missing", "backup"]
-FILTER_LABELS = {
+FILTER_LABELS: dict[str, str] = {
     "all": "All",
     "ready": "Ready",
     "patched": "Patched",

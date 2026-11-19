@@ -3,6 +3,7 @@ Controller spatial navigation, keyboard binding, and focus management for VNPM.
 """
 
 import logging
+
 import customtkinter as ctk
 
 from ..controller_manager import (
@@ -29,6 +30,7 @@ from .constants import (
     COLOR_ELEVATION_2,
     COLOR_ELEVATION_3,
 )
+from .mixin_host import MixinHost
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +38,7 @@ _HEADER_COUNT = 4
 _CHIP_COUNT = 7
 
 
-class NavigationMixin:
+class NavigationMixin(MixinHost):
     """Provides gamepad and keyboard navigation, focus visuals, and modal stacks."""
 
     def push_modal_controller_handler(self, handler):

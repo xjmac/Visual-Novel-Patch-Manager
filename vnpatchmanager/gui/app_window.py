@@ -8,16 +8,21 @@ import sys
 import threading
 from pathlib import Path
 from tkinter import messagebox
-from typing import Optional
+from typing import Any, Callable, Dict, Optional, TYPE_CHECKING, cast
 from PIL import Image, ImageTk
 
-try:
+from ..types import GameData, LibraryGame, LibraryStatusInfo, PatchData, VNInfo
+
+if TYPE_CHECKING:
     import customtkinter as ctk
-except ImportError:
-    class _FallbackCTk:
-        def __init__(self, *args, **kwargs):
-            raise RuntimeError("customtkinter is required to instantiate VNPatchManagerApp GUI")
-    ctk = type("ctk", (), {"CTk": _FallbackCTk})
+else:
+    try:
+        import customtkinter as ctk
+    except ImportError:
+        class _FallbackCTk:
+            def __init__(self, *args, **kwargs):
+                raise RuntimeError("customtkinter is required to instantiate VNPatchManagerApp GUI")
+        ctk = type("ctk", (), {"CTk": _FallbackCTk})
 
 from ..config_manager import ConfigManager
 from ..controller_manager import GamepadControllerManager
@@ -117,18 +122,18 @@ class VNPatchManagerApp(
         )
 
         # UI State Variables
-        self._all_supported_games = {}
-        self._banner_widgets = {}
+        self._all_supported_games: Dict[str, LibraryGame] = {}
+        self._banner_widgets: Dict[str, list] = {}
         self.search_var = ctk.StringVar(value="")
         self.filter_var = ctk.StringVar(value="all")
         self.sort_var = ctk.StringVar(value="A-Z")
         self.view_var = ctk.StringVar(value="Posters")
-        self._search_debounce_job = None
-        self._active_render_job = None
+        self._search_debounce_job: Optional[str] = None
+        self._active_render_job: Optional[str] = None
 
         # Controller & Spatial Focus State
-        self._card_entries = []
-        self._modal_controller_stack = []
+        self._card_entries: list = []
+        self._modal_controller_stack: list = []
         self._focused_zone = "LIBRARY"
         self._focus_band = "cards"
         self._focused_tab_idx = 0
@@ -139,8 +144,10 @@ class VNPatchManagerApp(
         self._focused_header_idx = 1
         self._settings_index = 0
         self._settings_open = False
-        self._game_page = None
-        self._selected_app_id = None
+        self._game_page: Optional[GamePage] = None
+        self._selected_app_id: Optional[str] = None
+        self._selected_game: Optional[LibraryGame] = None
+        self._selected_status: Optional[LibraryStatusInfo] = None
         self._library_scroll = (0.0, 1.0)
         self._empty_folder = False
         self._last_full = None
@@ -405,7 +412,7 @@ class VNPatchManagerApp(
             return False
         return not str(config.get("local_path", "")).strip()
 
-    def _open_game_page(self, app_id: str, game_data: dict, status_info: dict):
+    def _open_game_page(self, app_id: str, game_data: LibraryGame, status_info: LibraryStatusInfo):
         if self._use_full_page():
             canvas = getattr(self.scrollable_games, "_parent_canvas", None)
             if canvas:
@@ -421,14 +428,19 @@ class VNPatchManagerApp(
         return self._game_page
 
     def _mount_game_page(self):
+        app_id = self._selected_app_id
+        game_data = self._selected_game
+        status_info = self._selected_status
+        if app_id is None or game_data is None or status_info is None:
+            return
         if self._game_page is not None:
             self._game_page.destroy()
             self._game_page = None
         page = GamePage(
             self.detail_host,
-            self._selected_app_id,
-            self._selected_game,
-            self._selected_status,
+            app_id,
+            game_data,
+            status_info,
             on_back=self._close_game_page,
             pinned=self._use_full_page(),
             host=self,
@@ -502,11 +514,11 @@ class VNPatchManagerApp(
         try:
             import tkinter as tk
             if getattr(tk, "_default_root", None) is self:
-                tk._default_root = None
+                setattr(tk, "_default_root", None)
         except Exception:
             pass
 
-    def run_on_main_thread(self, func, *args, **kwargs):
+    def run_on_main_thread(self, func: Callable[..., Any], *args: Any, **kwargs: Any):
         """Thread-safe dispatch to execute a function on the main Tkinter thread."""
         if threading.current_thread() is threading.main_thread():
             try:
@@ -566,7 +578,7 @@ class VNPatchManagerApp(
                     self.vndb_scanner.check_app_ids(uncached_ids)
 
                 # 4. Same short list as VNPMService.scan_games.
-                supported = {}
+                supported: Dict[str, LibraryGame] = {}
                 for app_id, game_data in all_games.items():
                     app_key = str(app_id)
                     if not app_key or app_key == "0":
@@ -583,27 +595,30 @@ class VNPatchManagerApp(
                     if not self.service._include_in_library(game_data, vn_info, patch_info):
                         continue
 
-                    display_vn = vn_info
+                    display_vn = cast(VNInfo, vn_info)
                     if is_non_steam and game_data.get("name"):
                         matched_meta = self.non_steam_manager.match_vn_metadata(game_data["name"])
                         if matched_meta.get("vndb_id"):
                             matched_aid = str(matched_meta.get("matched_app_id") or "")
                             matched_info = self.service._vn_info_for(matched_aid) if matched_aid else {}
                             if matched_info:
-                                display_vn = dict(matched_info)
+                                display_vn = cast(VNInfo, dict(matched_info))
 
                     game_data["vndb"] = display_vn
 
                     cur_name = game_data.get("name", "")
                     if not cur_name or str(cur_name).startswith("Steam App #"):
-                        if display_vn.get("steam_title"):
-                            game_data["name"] = display_vn["steam_title"]
-                        elif display_vn.get("vn_title"):
-                            game_data["name"] = display_vn["vn_title"]
-                        elif patch_info and patch_info.get("game_name"):
-                            game_data["name"] = patch_info["game_name"]
+                        steam_title = display_vn.get("steam_title")
+                        vn_title = display_vn.get("vn_title")
+                        patch_name = patch_info.get("game_name") if patch_info else None
+                        if steam_title:
+                            game_data["name"] = steam_title
+                        elif vn_title:
+                            game_data["name"] = vn_title
+                        elif patch_name:
+                            game_data["name"] = patch_name
 
-                    supported[app_id] = game_data
+                    supported[app_id] = cast(LibraryGame, game_data)
 
                 # Pre-compute status & search index for each supported game in background
                 for aid, gdata in supported.items():
@@ -612,11 +627,11 @@ class VNPatchManagerApp(
                 # Pre-fetch cover arts
                 for app_id, gdata in supported.items():
                     try:
-                        is_new = self.cover_manager.download_cover(app_id, game_data=gdata)
+                        is_new = self.cover_manager.download_cover(app_id, game_data=cast(dict, gdata))
                         if is_new:
                             self.run_on_main_thread(lambda aid=app_id: self._refresh_banner(aid))
                         if hasattr(self.cover_manager, "download_hero"):
-                            self.cover_manager.download_hero(app_id, game_data=gdata)
+                            self.cover_manager.download_hero(app_id, game_data=cast(dict, gdata))
                     except Exception:
                         pass
 
@@ -653,7 +668,7 @@ class VNPatchManagerApp(
         except Exception:
             return False
 
-    def _mutation_detail(self, result: dict, fallback: str) -> str:
+    def _mutation_detail(self, result: Dict[str, Any], fallback: str) -> str:
         error = result.get("error")
         if error:
             return str(error)
@@ -680,7 +695,7 @@ class VNPatchManagerApp(
             text_color=COLOR_STATUS_RED,
         )
 
-    def _start_mutation(self, task) -> None:
+    def _start_mutation(self, task: Callable[[], None]) -> None:
         """Run one install mutation. A second click while it runs is ignored."""
         if self._mutation_in_flight:
             return
@@ -698,19 +713,21 @@ class VNPatchManagerApp(
             self._mutation_in_flight = False
             raise
 
-    def run_patch(self, game_data, patch_data):
+    def run_patch(self, game_data: LibraryGame, patch_data: Optional[PatchData]):
         """Executes patch installation on a background worker thread."""
         if self._mutation_in_flight:
             return
-        if not game_data.get("is_installed", True) or not game_data.get("path") or not Path(game_data["path"]).exists():
+        name = game_data.get("name", "")
+        install_path = game_data.get("path")
+        if not game_data.get("is_installed", True) or not install_path or not Path(install_path).exists():
             messagebox.showwarning(
                 "Game Not Installed",
-                f"'{game_data['name']}' is not currently installed on this device.\n\nPlease install the game via Steam before applying the patch.",
+                f"'{name}' is not currently installed on this device.\n\nPlease install the game via Steam before applying the patch.",
             )
-            self.lbl_status.configure(text=f"Cannot patch '{game_data['name']}': Game not installed.", text_color="#f87171")
+            self.lbl_status.configure(text=f"Cannot patch '{name}': Game not installed.", text_color="#f87171")
             return
 
-        self.lbl_status.configure(text=f"Patching {game_data['name']}...", text_color="gray")
+        self.lbl_status.configure(text=f"Patching {name}...", text_color="gray")
         self.progress_bar.configure(mode="indeterminate")
         self.progress_bar.start()
 
@@ -720,7 +737,7 @@ class VNPatchManagerApp(
             try:
                 result = self.service.apply_patch(
                     app_id,
-                    game_data=game_data,
+                    game_data=cast(GameData, game_data),
                     patch_data=patch_data,
                     log_callback=self._status_log,
                 )
@@ -734,15 +751,17 @@ class VNPatchManagerApp(
 
         self._start_mutation(_patch_task)
 
-    def run_rollback(self, game_data):
+    def run_rollback(self, game_data: LibraryGame):
         """Restores a game from local backup on a background worker thread."""
         if self._mutation_in_flight:
             return
-        if not game_data.get("is_installed", True) or not game_data.get("path") or not Path(game_data["path"]).exists():
-            messagebox.showwarning("Game Not Installed", f"'{game_data['name']}' is not installed.")
+        name = game_data.get("name", "")
+        install_path = game_data.get("path")
+        if not game_data.get("is_installed", True) or not install_path or not Path(install_path).exists():
+            messagebox.showwarning("Game Not Installed", f"'{name}' is not installed.")
             return
 
-        self.lbl_status.configure(text=f"Restoring original {game_data['name']} from backup...", text_color="gray")
+        self.lbl_status.configure(text=f"Restoring original {name} from backup...", text_color="gray")
         self.progress_bar.configure(mode="indeterminate")
         self.progress_bar.start()
 
@@ -752,7 +771,7 @@ class VNPatchManagerApp(
             try:
                 result = self.service.restore_backup(
                     app_id,
-                    game_data=game_data,
+                    game_data=cast(GameData, game_data),
                     log_callback=self._status_log,
                 )
                 if not result.get("success"):
@@ -767,11 +786,17 @@ class VNPatchManagerApp(
 
         self._start_mutation(_rollback_task)
 
-    def run_steam_restore(self, game_data, patch_data=None, app_id=None):
+    def run_steam_restore(
+        self,
+        game_data: LibraryGame,
+        patch_data: Optional[PatchData] = None,
+        app_id: Optional[str] = None,
+    ):
         """Restores original vanilla game files via Steam depot redownload."""
         if self._mutation_in_flight:
             return
-        if not game_data.get("is_installed", True) or not game_data.get("path") or not Path(game_data["path"]).exists():
+        install_path = game_data.get("path")
+        if not game_data.get("is_installed", True) or not install_path or not Path(install_path).exists():
             messagebox.showwarning("Game Not Installed", f"'{game_data.get('name', 'Game')}' is not installed.")
             return
 
@@ -795,7 +820,7 @@ class VNPatchManagerApp(
             try:
                 result = self.service.restore_via_steam(
                     str(resolved_app_id or ""),
-                    game_data=game_data,
+                    game_data=cast(GameData, game_data),
                     patch_data=patch_data,
                     log_callback=self._status_log,
                 )
@@ -811,16 +836,16 @@ class VNPatchManagerApp(
 
         self._start_mutation(_steam_task)
 
-    def run_codec_fix(self, game_data: dict, app_id: Optional[str] = None):
+    def run_codec_fix(self, game_data: LibraryGame, app_id: Optional[str] = None):
         """Convenience alias for run_fix_video."""
         resolved_app_id = app_id or game_data.get("steam_app_id") or ""
         self.run_fix_video(str(resolved_app_id), game_data)
 
-    def run_fix_video(self, app_id: str, game_data: dict):
+    def run_fix_video(self, app_id: str, game_data: LibraryGame):
         """Applies video codec / Media Foundation / Quartz fixes to the game's Proton prefix."""
         if self._mutation_in_flight:
             return
-        self.lbl_status.configure(text=f"Applying video fixes for {game_data['name']} (App #{app_id})...", text_color="gray")
+        self.lbl_status.configure(text=f"Applying video fixes for {game_data.get('name', '')} (App #{app_id})...", text_color="gray")
         self.progress_bar.configure(mode="indeterminate")
         self.progress_bar.start()
 
@@ -846,25 +871,26 @@ class VNPatchManagerApp(
 
         self._start_mutation(_fix_task)
 
-    def run_remove_non_steam(self, app_id: str, game_data: dict):
+    def run_remove_non_steam(self, app_id: str, game_data: LibraryGame):
         """Confirms and removes a non-Steam visual novel shortcut from Steam and VNPM on background thread."""
+        name = game_data.get("name", "")
         confirmed = messagebox.askyesno(
             "Remove Non-Steam Shortcut?",
-            f"Are you sure you want to remove '{game_data['name']}' from Steam and VNPM?\n\n(This will remove the Steam shortcut and artwork, but will not delete your game files.)",
+            f"Are you sure you want to remove '{name}' from Steam and VNPM?\n\n(This will remove the Steam shortcut and artwork, but will not delete your game files.)",
             parent=self,
         )
         if not confirmed:
             return
 
         aid_32 = int(app_id) if str(app_id).isdigit() else None
-        self.lbl_status.configure(text=f"Removing non-Steam game '{game_data['name']}'...", text_color="gray")
+        self.lbl_status.configure(text=f"Removing non-Steam game '{name}'...", text_color="gray")
         self.progress_bar.configure(mode="indeterminate")
         self.progress_bar.start()
 
         def _worker():
             try:
                 success, msg = self.non_steam_manager.remove_non_steam_game(
-                    app_name=game_data["name"],
+                    app_name=name,
                     appid_32=aid_32,
                 )
                 def _done():
@@ -885,11 +911,11 @@ class VNPatchManagerApp(
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def run_custom_artwork(self, app_id: str, game_data: dict):
+    def run_custom_artwork(self, app_id: str, game_data: LibraryGame):
         """Opens the visual artwork browser modal for this game."""
         self.open_artwork_browser_modal(app_id, game_data)
 
-    def open_artwork_browser_modal(self, app_id: str, game_data: dict):
+    def open_artwork_browser_modal(self, app_id: str, game_data: LibraryGame):
         """Opens an interactive artwork browser modal."""
         show_artwork_browser_modal(self, app_id, game_data)
 

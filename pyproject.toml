@@ -36,6 +36,7 @@ dev = [
     "pytest-cov>=5.0.0",
     "ruff>=0.4.0",
     "mypy>=1.13.0",
+    "pyright>=1.1.390",
 ]
 
 [project.scripts]
@@ -71,3 +72,22 @@ show_error_codes = true
 [[tool.mypy.overrides]]
 module = ["smbclient", "smbclient.*", "vdf", "vdf.*"]
 ignore_missing_imports = true
+
+[tool.pyright]
+pythonVersion = "3.10"
+pythonPlatform = "Linux"
+typeCheckingMode = "basic"
+stubPath = "typings"
+include = [
+    "vnpatchmanager/gui",
+    "decky-plugin/main.py",
+    "decky-plugin/ipc_client.py",
+    "decky-plugin/scripts/write-vn-library.py",
+]
+exclude = [
+    "**/node_modules",
+    "**/__pycache__",
+    "decky-plugin/dist",
+]
+extraPaths = ["decky-plugin"]
+reportMissingModuleSource = false

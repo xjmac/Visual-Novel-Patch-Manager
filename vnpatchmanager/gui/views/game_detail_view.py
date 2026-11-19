@@ -5,8 +5,10 @@ Game Mode and narrow windows replace the library and pin the primary action.
 
 import logging
 import webbrowser
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 import customtkinter as ctk
+
+from ...types import LibraryGame, LibraryStatusInfo, PatchData, VNInfo
 
 from ...controller_manager import (
     ACTION_BACK,
@@ -39,8 +41,8 @@ from ..theme import (
 logger = logging.getLogger(__name__)
 
 
-def _vndb_url(status_info: dict) -> Optional[str]:
-    vn_info = status_info.get("vn_info") or {}
+def _vndb_url(status_info: LibraryStatusInfo) -> Optional[str]:
+    vn_info: VNInfo = status_info.get("vn_info") or {}
     url = vn_info.get("vndb_url")
     if url:
         return url
@@ -57,9 +59,9 @@ class GamePage(ctk.CTkFrame):
         self,
         parent: Any,
         app_id: str,
-        game_data: Dict[str, Any],
-        status_info: Dict[str, Any],
-        on_back: Optional[Any] = None,
+        game_data: LibraryGame,
+        status_info: LibraryStatusInfo,
+        on_back: Optional[Callable[[], None]] = None,
         pinned: bool = False,
         host: Optional[Any] = None,
     ):
@@ -190,7 +192,7 @@ class GamePage(ctk.CTkFrame):
             anchor="w",
         ).grid(row=2, column=0, sticky="ew", padx=16, pady=(8, 8))
 
-    def _primary_spec(self, word: str):
+    def _primary_spec(self, word: str) -> Optional[Tuple[str, Callable[[], None]]]:
         if word == "Ready":
             return ("Apply patch", self._apply)
         if word == "Patched":
@@ -277,7 +279,7 @@ class GamePage(ctk.CTkFrame):
             ctk.CTkLabel(line, text=value, anchor="w", text_color=COLOR_TEXT_PRIMARY, font=ctk.CTkFont(size=13), wraplength=260, justify="left").pack(side="left", fill="x", expand=True)
         self._details_body.pack(fill="x", pady=(4, 0))
 
-    def _patch_data(self):
+    def _patch_data(self) -> Optional[PatchData]:
         repo = getattr(self.parent, "repo", None)
         if repo is None:
             return None
@@ -445,9 +447,9 @@ class GamePage(ctk.CTkFrame):
 def show_game_detail_modal(
     parent: Any,
     app_id: str,
-    game_data: Dict[str, Any],
-    status_info: Dict[str, Any],
-    on_close: Optional[Any] = None,
+    game_data: LibraryGame,
+    status_info: LibraryStatusInfo,
+    on_close: Optional[Callable[[], None]] = None,
 ) -> GamePage:
     """Mount the game page inside parent. Used by the window and by GUI tests."""
     page = GamePage(parent, app_id, game_data, status_info, on_back=on_close, pinned=True, host=parent)

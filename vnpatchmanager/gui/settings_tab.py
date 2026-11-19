@@ -6,10 +6,12 @@ import logging
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog
+from typing import Any
 import customtkinter as ctk
 
 from ..version import APP_NAME, APP_VERSION
 from .constants import MODE_LOCAL_DISPLAY, MODE_SMB_DISPLAY
+from .mixin_host import MixinHost
 from .theme import (
     COLOR_BORDER_2,
     COLOR_ELEVATION_1,
@@ -25,7 +27,7 @@ from .theme import (
 logger = logging.getLogger(__name__)
 
 
-class SettingsTabMixin:
+class SettingsTabMixin(MixinHost):
     """Settings form, storage configuration, and persistence."""
 
     def _browse_local_path(self):
@@ -298,7 +300,7 @@ class SettingsTabMixin:
             self._paint_connection_chips()
 
     def _settings_targets(self):
-        items = [self._chip_local, self._chip_network]
+        items: list[Any] = [self._chip_local, self._chip_network]
         if self.var_mode.get() in ("local", MODE_LOCAL_DISPLAY, "Local"):
             items.extend([self.entry_local_path, self._btn_browse])
         else:
