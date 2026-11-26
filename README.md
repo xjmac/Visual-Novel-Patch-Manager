@@ -49,8 +49,8 @@ A lightweight, automated Visual Novel patch manager designed to streamline patch
   - Seamless operation in Steam Deck Desktop Mode, or launched via Game Mode as a non-Steam shortcut.
 
 - **🔌 Game Mode Daemon**
-  - `vnpm --daemon` (also `--service`) serves JSON-RPC on `~/.cache/vnpatchmanager/vnpm.sock` for the Decky Loader plugin. That directory is mode `0700`. Long calls return a job id, and the plugin polls for the result. The daemon keeps at most 64 waiting jobs.
-  - Plugin setup is documented in [decky-plugin/README.md](decky-plugin/README.md).
+  - `vnpm --daemon` (also `--service`) serves JSON-RPC on `~/.cache/vnpatchmanager/vnpm.sock`. That directory is mode `0700`. Long calls return a job id, and the client polls for the result. The daemon keeps at most 64 waiting jobs.
+  - The Quick Access plugin lives in the standalone local project `decky-vnpm` (it is not published as a GitHub repository). The socket contract is in [docs/IPC.md](docs/IPC.md).
 
 - **🎬 Codec Fixes**
   - Applies Proton video codec fixes for a Steam app from the desktop window or from the daemon.
@@ -115,10 +115,27 @@ With the package installed, `vnpm` opens the CustomTkinter window. `python vnpat
 | `--version`, `-V` | Print the version and exit |
 | `--debug`, `-d` | Enable verbose debug logging |
 | `--list`, `-l` | List detected visual novels and patch statuses without opening the window |
-| `--daemon`, `--service` | Run the headless JSON-RPC daemon for the Decky Loader plugin |
+| `--daemon`, `--service` | Run the headless JSON-RPC daemon for the Quick Access plugin |
 | `--sync-vndb` | Force-refresh the local VNDB database snapshot |
 | `--export-licenses [FILE]` | Read Steam AppIDs from `FILE` (default `raw_licenses.txt`) and export names |
 | `--output-file`, `-o FILE` | Output path for `--export-licenses` (default `my_steam_games.txt`) |
+
+---
+
+## IPC
+
+`vnpm --daemon` (also `--service`) serves JSON-RPC 2.0 on
+`~/.cache/vnpatchmanager/vnpm.sock`. The directory is mode `0700`. The socket is
+mode `0600`; if chmod fails, the server logs the failure and keeps listening.
+One request line, one response line.
+
+- Immediate: `get_status` returns `{status, app_name, version, mode, local_path, steam_root}`.
+- Job methods return `{job_id, method, status: "queued"}` and do not wait: `scan_games` (no params); `apply_patch`, `restore_backup`, `restore_via_steam`, and `fix_codecs` with `{app_id}` as a string. Socket callers pass only `app_id`.
+- `get_job` with `{job_id}` returns `{job_id, method, status, result, error, logs}`. `list_jobs` returns those records. Status values include `queued`, `succeeded`, `failed`, and `missing`.
+- Waiting jobs are capped at 64. A running job does not take a slot. The next long call raises `job queue is full` and stores nothing. Finished jobs are capped at 64.
+- `stop` shuts the server down.
+
+The full contract is in [docs/IPC.md](docs/IPC.md). The Quick Access plugin that uses it lives in the standalone local project `decky-vnpm`.
 
 ---
 
@@ -138,9 +155,9 @@ Visual-Novel-Patch-Manager/
 │   ├── vndb_scanner.py       # VNDB database matching and metadata lookup
 │   ├── patch_repository.py   # Local and SMB patch discovery
 │   └── cover_art_manager.py  # Local caching and fetching of game cover art
-├── decky-plugin/             # SteamOS Game Mode Quick Access plugin
 ├── scripts/                  # add_to_steam.py and VNDB/license helpers
 ├── tests/                    # Automated unit and integration tests
+├── docs/IPC.md               # JSON-RPC socket contract for vnpm --daemon
 ├── install.sh                # User install into ~/.local/share/vnpm/venv
 ├── uninstall.sh              # Remove the app, venv, and Steam shortcuts
 ├── start.sh                  # Dev launcher; creates .venv from requirements.txt
@@ -158,7 +175,7 @@ Visual-Novel-Patch-Manager/
 
 `./start.sh` creates `.venv` and installs runtime packages from `requirements.txt`. That environment does not include pytest. `./install.sh` uses `~/.local/share/vnpm/venv` and also does not include pytest.
 
-Install the `dev` extra (pytest, pytest-cov, ruff, mypy, and pyright), then run the suite with the same interpreter. Python 3.10 through 3.14 are supported. CustomTkinter tests need a display; on a headless machine, `xvfb-run` provides one. CI on Ubuntu 24.04 installs the locked dev set from `uv.lock`, runs this suite for Python 3.10 through 3.14, checks `vnpatchmanager/`, `tests/`, and `decky-plugin/` with Ruff rules `E`, `F`, and `W`, runs mypy on `patch_execution`, `backup_manager`, `ipc_service`, and `patch_repository`, and runs pyright on the window, the cards, and the Decky plugin:
+Install the `dev` extra (pytest, pytest-cov, ruff, mypy, and pyright), then run the suite with the same interpreter. Python 3.10 through 3.14 are supported. CustomTkinter tests need a display; on a headless machine, `xvfb-run` provides one. CI on Ubuntu 24.04 installs the locked dev set from `uv.lock`, runs this suite for Python 3.10 through 3.14, checks `vnpatchmanager/` and `tests/` with Ruff rules `E`, `F`, and `W`, runs mypy on `patch_execution`, `backup_manager`, `ipc_service`, and `patch_repository`, and runs pyright on the window and the cards:
 
 ```bash
 python -m pip install -e ".[dev]"

@@ -19,10 +19,10 @@ python -m pip install -e ".[dev]"
 Ruff is limited to rules `E`, `F`, and `W`:
 
 ```bash
-ruff check vnpatchmanager/ tests/ decky-plugin/
+ruff check vnpatchmanager/ tests/
 ```
 
-mypy checks `patch_execution`, `backup_manager`, `ipc_service`, and `patch_repository`. pyright checks the window, the cards, and the Decky plugin:
+mypy checks `patch_execution`, `backup_manager`, `ipc_service`, and `patch_repository`. pyright checks the window and the cards:
 
 ```bash
 mypy

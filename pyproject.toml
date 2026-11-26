@@ -80,14 +80,9 @@ typeCheckingMode = "basic"
 stubPath = "typings"
 include = [
     "vnpatchmanager/gui",
-    "decky-plugin/main.py",
-    "decky-plugin/ipc_client.py",
-    "decky-plugin/scripts/write-vn-library.py",
 ]
 exclude = [
     "**/node_modules",
     "**/__pycache__",
-    "decky-plugin/dist",
 ]
-extraPaths = ["decky-plugin"]
 reportMissingModuleSource = false
