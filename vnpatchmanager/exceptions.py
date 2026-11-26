@@ -33,4 +33,8 @@ class ShortcutsVdfError(VNPatchError):
     """Existing shortcuts.vdf could not be parsed; the file was not modified."""
     pass
 
+class LunaError(VNPatchError):
+    """Raised when optional LunaTranslator install, launch, or Steam launch-option work fails."""
+    pass
+
 

@@ -29,6 +29,8 @@ mypy
 pyright
 ```
 
+LunaTranslator tests mock the GitHub releases API and never download the real zip.
+
 CustomTkinter tests need a display. On a headless machine, `xvfb-run` provides one:
 
 ```bash

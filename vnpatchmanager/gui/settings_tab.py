@@ -5,7 +5,7 @@ Settings sheet: patch folder, network share, and artwork.
 import logging
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 from typing import Any
 import customtkinter as ctk
 
@@ -248,6 +248,96 @@ class SettingsTabMixin(MixinHost):
             row=7, column=0, sticky="w", pady=(0, 8)
         )
 
+        luna = ctk.CTkFrame(body, fg_color="transparent")
+        luna.grid(row=4, column=0, sticky="ew", padx=16, pady=(8, 16))
+        luna.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            luna,
+            text="LunaTranslator",
+            font=ctk.CTkFont(size=15, weight="bold"),
+            text_color=COLOR_TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            luna,
+            text=(
+                "Optional. VNPM does not bundle LunaTranslator. On request it downloads the official "
+                "x64 release from GitHub, checks the size and sha256 digest, and stores it under "
+                "~/.local/share/vnpm/lunatranslator/. LunaTranslator is GPLv3 and separate from VNPM."
+            ),
+            font=ctk.CTkFont(size=12),
+            text_color=COLOR_TEXT_MUTED,
+            anchor="w",
+            wraplength=420,
+            justify="left",
+        ).grid(row=1, column=0, sticky="w", pady=(2, 8))
+        self.lbl_luna_status = ctk.CTkLabel(
+            luna,
+            text="Not installed.",
+            font=ctk.CTkFont(size=13),
+            text_color=COLOR_TEXT_SECONDARY,
+            anchor="w",
+            wraplength=420,
+            justify="left",
+        )
+        self.lbl_luna_status.grid(row=2, column=0, sticky="w", pady=(0, 8))
+        luna_btns = ctk.CTkFrame(luna, fg_color="transparent")
+        luna_btns.grid(row=3, column=0, sticky="ew")
+        self._btn_luna_install = ctk.CTkButton(
+            luna_btns,
+            text="Install",
+            height=MIN_TOUCH_TARGET,
+            width=100,
+            fg_color=COLOR_PRIMARY_BLUE,
+            hover_color=COLOR_PRIMARY_HOVER,
+            command=self._luna_install_clicked,
+        )
+        self._btn_luna_install.pack(side="left", padx=(0, 8))
+        self._btn_luna_update = ctk.CTkButton(
+            luna_btns,
+            text="Update",
+            height=MIN_TOUCH_TARGET,
+            width=100,
+            fg_color=COLOR_ELEVATION_2,
+            hover_color=COLOR_ELEVATION_1,
+            border_width=1,
+            border_color=COLOR_BORDER_2,
+            command=self._luna_update_clicked,
+        )
+        self._btn_luna_update.pack(side="left", padx=(0, 8))
+        self._btn_luna_remove = ctk.CTkButton(
+            luna_btns,
+            text="Remove",
+            height=MIN_TOUCH_TARGET,
+            width=100,
+            fg_color=COLOR_ELEVATION_2,
+            hover_color=COLOR_ELEVATION_1,
+            border_width=1,
+            border_color=COLOR_BORDER_2,
+            command=self._luna_remove_clicked,
+        )
+        self._btn_luna_remove.pack(side="left")
+        self._btn_luna_project = ctk.CTkButton(
+            luna,
+            text="Official project (GPLv3)",
+            height=MIN_TOUCH_TARGET,
+            fg_color="transparent",
+            text_color=COLOR_PRIMARY_BLUE,
+            hover_color=COLOR_ELEVATION_2,
+            command=lambda: webbrowser.open("https://github.com/HIllya51/LunaTranslator"),
+        )
+        self._btn_luna_project.grid(row=4, column=0, sticky="w", pady=(8, 0))
+        ctk.CTkLabel(
+            luna,
+            text="Launching it in a Proton prefix needs protontricks-launch. VNPM will not install protontricks.",
+            font=ctk.CTkFont(size=12),
+            text_color=COLOR_TEXT_MUTED,
+            anchor="w",
+            wraplength=420,
+            justify="left",
+        ).grid(row=5, column=0, sticky="w", pady=(4, 0))
+        self._refresh_luna_settings()
+
         foot = ctk.CTkFrame(host, fg_color=COLOR_ELEVATION_1, corner_radius=0)
         foot.grid(row=2, column=0, sticky="ew")
         foot.grid_columnconfigure(0, weight=1)
@@ -310,9 +400,74 @@ class SettingsTabMixin(MixinHost):
             self._btn_get_key,
             self.switch_sgdb_nsfw,
             self.switch_sgdb_animated,
+            self._btn_luna_install,
+            self._btn_luna_update,
+            self._btn_luna_remove,
+            self._btn_luna_project,
             self.btn_save,
         ])
         return items
+
+    def _refresh_luna_settings(self):
+        """Update the optional LunaTranslator status and button states."""
+        from ..luna import luna_is_installed, protontricks_available
+
+        installed = luna_is_installed()
+        record = self.config_manager.config.get("luna") if hasattr(self, "config_manager") else None
+        version = ""
+        if isinstance(record, dict):
+            version = str(record.get("version") or record.get("tag") or "")
+        if installed:
+            label = f"Installed{f' ({version})' if version else ''}."
+            if not protontricks_available():
+                label += " protontricks-launch was not found; game launch stays disabled."
+            self.lbl_luna_status.configure(text=label)
+            self._btn_luna_install.configure(state="disabled")
+            self._btn_luna_update.configure(state="normal")
+            self._btn_luna_remove.configure(state="normal")
+        else:
+            extra = " Game launch stays disabled until you install it."
+            self.lbl_luna_status.configure(text="Not installed." + extra)
+            self._btn_luna_install.configure(state="normal")
+            self._btn_luna_update.configure(state="disabled")
+            self._btn_luna_remove.configure(state="disabled")
+
+    def _luna_busy(self) -> bool:
+        return bool(getattr(self, "_mutation_in_flight", False))
+
+    def _luna_install_clicked(self):
+        if self._luna_busy():
+            return
+        self.run_luna_install()
+
+    def _luna_update_clicked(self):
+        if self._luna_busy():
+            return
+        self.run_luna_update()
+
+    def _luna_remove_clicked(self):
+        if self._luna_busy():
+            return
+        if not messagebox.askyesno(
+            "Remove LunaTranslator?",
+            "Delete the VNPM-managed LunaTranslator install? This does not uninstall VNPM.",
+            parent=self,
+        ):
+            return
+        wipe_userconfig = messagebox.askyesno(
+            "Delete LunaTranslator settings?",
+            "Also delete the userconfig directory? That cannot be undone. Choose No to keep those settings.",
+            parent=self,
+            default=messagebox.NO,
+        )
+        clear_options = messagebox.askyesno(
+            "Clear Steam launch options?",
+            "Remove the VNPM LunaTranslator wrapper from existing Steam launch options? "
+            "Other launch-option text stays. VNPM will copy each Steam file it edits.",
+            parent=self,
+            default=messagebox.NO,
+        )
+        self.run_luna_remove(wipe_userconfig=bool(wipe_userconfig), clear_launch_options=bool(clear_options))
 
     def save_settings(self):
         """Commits GUI inputs to the config manager and refreshes the library."""

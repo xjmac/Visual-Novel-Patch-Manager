@@ -55,6 +55,11 @@ A lightweight, automated Visual Novel patch manager designed to streamline patch
 - **🎬 Codec Fixes**
   - Applies Proton video codec fixes for a Steam app from the desktop window or from the daemon.
 
+- **🌙 Optional LunaTranslator launch**
+  - Settings can download the official x64 [LunaTranslator](https://github.com/HIllya51/LunaTranslator) release (GPLv3) on request, verify its size and sha256 digest, and store it under `~/.local/share/vnpm/lunatranslator/`. It is not bundled, not a VNPM dependency, and is not downloaded until you ask.
+  - A game page button starts the game and schedules LunaTranslator in that Proton prefix through `~/.local/share/vnpm/bin/luna-launch`. The button stays disabled until LunaTranslator is installed, `protontricks-launch` is on `PATH`, and a Proton prefix exists. VNPM does not install protontricks.
+  - A separate per-game toggle can write a Steam launch option after a confirm dialog. VNPM copies the Steam config it is about to edit, keeps other launch-option text, and never adds a game to the library. Update keeps `userconfig`; remove asks before deleting it or clearing launch options.
+
 ---
 
 ## 🚀 Quick Start & Installation
@@ -151,6 +156,8 @@ Visual-Novel-Patch-Manager/
 │   ├── backup_manager.py     # Save-safe restore and interrupted-swap recovery
 │   ├── non_steam_manager.py  # shortcuts.vdf registration
 │   ├── codec_fixer.py        # Proton video codec fixes
+│   ├── luna.py               # Optional LunaTranslator download, wrapper, and launch
+│   ├── steam_launch_options.py  # Confirm-gated Steam LaunchOptions edits
 │   ├── steam_scanner.py      # Steam library and game manifest detection
 │   ├── vndb_scanner.py       # VNDB database matching and metadata lookup
 │   ├── patch_repository.py   # Local and SMB patch discovery
@@ -187,3 +194,8 @@ xvfb-run -a python -m pytest --cov=vnpatchmanager --cov-fail-under=80 tests/
 ## 📄 License
 
 This project is licensed under the [MIT License](LICENSE) — see the LICENSE file for details.
+
+Optional LunaTranslator support downloads the official binaries from
+[HIllya51/LunaTranslator](https://github.com/HIllya51/LunaTranslator), which is GPLv3.
+VNPM does not vendor that project. The copy under `~/.local/share/vnpm/lunatranslator/`
+is separate from this MIT-licensed tree.

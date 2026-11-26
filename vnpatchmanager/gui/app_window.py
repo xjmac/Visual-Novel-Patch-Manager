@@ -473,6 +473,8 @@ class VNPatchManagerApp(
         self._settings_open = True
         self._settings_index = 0
         self._focused_zone = "SETTINGS"
+        if hasattr(self, "_refresh_luna_settings"):
+            self._refresh_luna_settings()
         self._sync_layout()
         self._apply_focus_visuals()
 
@@ -870,6 +872,145 @@ class VNPatchManagerApp(
                 )
 
         self._start_mutation(_fix_task)
+
+    def run_luna_launch(self, app_id: str, game_data: LibraryGame):
+        """Start the game and schedule LunaTranslator through the VNPM wrapper."""
+        from ..luna import launch_game_with_luna, launch_disabled_reason
+
+        reason = launch_disabled_reason(app_id, game_data)
+        if reason:
+            self.lbl_status.configure(text=reason, text_color=COLOR_STATUS_RED)
+            return
+        try:
+            launch_game_with_luna(app_id, game_data)
+            self.lbl_status.configure(
+                text=f"Launching {game_data.get('name', 'game')} with LunaTranslator…",
+                text_color=COLOR_STATUS_PATCHED,
+            )
+        except Exception as exc:
+            logger.error("LunaTranslator launch failed: %s", exc, exc_info=True)
+            self.lbl_status.configure(text=str(exc), text_color=COLOR_STATUS_RED)
+
+    def run_luna_steam_option(self, app_id: str, game_data: LibraryGame, enabled: bool):
+        """Write or strip the VNPM Luna wrapper on an existing Steam launch option."""
+        from ..luna import luna_is_installed, luna_wrapper_path, write_wrapper
+        from ..steam_launch_options import apply_luna_launch_option
+
+        if not luna_is_installed():
+            messagebox.showinfo(
+                "LunaTranslator",
+                "Install LunaTranslator in Settings before writing a Steam launch option.",
+                parent=self,
+            )
+            return
+        write_wrapper()
+        steam_root = self.steam_scanner.get_steam_root() if hasattr(self, "steam_scanner") else None
+        result = apply_luna_launch_option(
+            str(app_id),
+            enabled,
+            wrapper_path=luna_wrapper_path(),
+            is_non_steam=bool(game_data.get("is_non_steam")),
+            steam_root=steam_root,
+        )
+        if result.get("success"):
+            self.lbl_status.configure(text=str(result.get("message") or "Launch option updated."), text_color=COLOR_STATUS_PATCHED)
+            if hasattr(self, "_remount_game_page"):
+                self._remount_game_page()
+            return
+        messagebox.showerror("Steam launch option", str(result.get("message") or "Launch option was not changed."), parent=self)
+        self.lbl_status.configure(text=str(result.get("message") or "Launch option was not changed."), text_color=COLOR_STATUS_RED)
+
+    def run_luna_install(self):
+        """Download the official LunaTranslator x64 zip after the user asks in Settings."""
+        self._run_luna_managed_install(update=False)
+
+    def run_luna_update(self):
+        """Re-download LunaTranslator and keep userconfig."""
+        self._run_luna_managed_install(update=True)
+
+    def _run_luna_managed_install(self, *, update: bool):
+        from ..luna import install_luna, update_luna
+
+        if self._mutation_in_flight:
+            return
+        self.lbl_status.configure(
+            text="Updating LunaTranslator…" if update else "Installing LunaTranslator…",
+            text_color="gray",
+        )
+        self.progress_bar.configure(mode="indeterminate")
+        self.progress_bar.start()
+
+        def _task():
+            try:
+                worker = update_luna if update else install_luna
+                info = worker(config=self.config_manager.config, log_callback=self._status_log)
+                self.config_manager.save_config()
+                version = info.get("version") or info.get("tag") or ""
+
+                def _done():
+                    self._stop_progress()
+                    self._refresh_luna_settings()
+                    label = f"LunaTranslator {version} installed." if version else "LunaTranslator installed."
+                    self.lbl_status.configure(text=label, text_color=COLOR_STATUS_PATCHED)
+
+                self.run_on_main_thread(_done)
+            except Exception as exc:
+                logger.error("LunaTranslator install failed: %s", exc, exc_info=True)
+                detail = str(exc)
+
+                def _fail(message=detail):
+                    self._stop_progress()
+                    self._refresh_luna_settings()
+                    self.lbl_status.configure(text=message, text_color=COLOR_STATUS_RED)
+                    messagebox.showerror("LunaTranslator", message, parent=self)
+
+                self.run_on_main_thread(_fail)
+
+        self._start_mutation(_task)
+
+    def run_luna_remove(self, *, wipe_userconfig: bool, clear_launch_options: bool):
+        """Remove the managed LunaTranslator install after Settings confirms."""
+        from ..luna import luna_wrapper_path, remove_luna
+        from ..steam_launch_options import clear_luna_launch_options
+
+        if self._mutation_in_flight:
+            return
+        self.lbl_status.configure(text="Removing LunaTranslator…", text_color="gray")
+        self.progress_bar.configure(mode="indeterminate")
+        self.progress_bar.start()
+        steam_root = self.steam_scanner.get_steam_root() if hasattr(self, "steam_scanner") else None
+        wrapper = luna_wrapper_path()
+
+        def _task():
+            try:
+                if clear_launch_options:
+                    clear_luna_launch_options(wrapper_path=wrapper, steam_root=steam_root)
+                remove_luna(
+                    config=self.config_manager.config,
+                    wipe_userconfig=wipe_userconfig,
+                )
+                self.config_manager.save_config()
+
+                def _done():
+                    self._stop_progress()
+                    self._refresh_luna_settings()
+                    self.lbl_status.configure(text="LunaTranslator removed.", text_color=COLOR_STATUS_PATCHED)
+                    if hasattr(self, "_remount_game_page"):
+                        self._remount_game_page()
+
+                self.run_on_main_thread(_done)
+            except Exception as exc:
+                logger.error("LunaTranslator remove failed: %s", exc, exc_info=True)
+                detail = str(exc)
+
+                def _fail(message=detail):
+                    self._stop_progress()
+                    self._refresh_luna_settings()
+                    self.lbl_status.configure(text=message, text_color=COLOR_STATUS_RED)
+
+                self.run_on_main_thread(_fail)
+
+        self._start_mutation(_task)
 
     def run_remove_non_steam(self, app_id: str, game_data: LibraryGame):
         """Confirms and removes a non-Steam visual novel shortcut from Steam and VNPM on background thread."""

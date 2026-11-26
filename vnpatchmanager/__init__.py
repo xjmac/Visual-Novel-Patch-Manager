@@ -27,6 +27,7 @@ from .exceptions import (
     NetworkError,
     SteamScanError,
     ShortcutsVdfError,
+    LunaError,
 )
 from .types import GameData, PatchAction, PatchData, ScanGameSummary, VNInfo
 
@@ -60,6 +61,7 @@ __all__ = [
     "NetworkError",
     "SteamScanError",
     "ShortcutsVdfError",
+    "LunaError",
     "GameData",
     "PatchAction",
     "PatchData",

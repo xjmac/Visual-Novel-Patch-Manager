@@ -17,6 +17,7 @@ from vnpatchmanager.exceptions import (
     NetworkError,
     SteamScanError,
     ShortcutsVdfError,
+    LunaError,
 )
 
 
@@ -51,6 +52,7 @@ def test_exception_hierarchy():
         NetworkError,
         SteamScanError,
         ShortcutsVdfError,
+        LunaError,
     ]:
         err = exc_cls("Test error")
         assert isinstance(err, VNPatchError)

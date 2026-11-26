@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Optional LunaTranslator support: Settings can download the official x64 GitHub release on request, verify size and sha256, and install it under `~/.local/share/vnpm/lunatranslator/`. A game-page button launches through `~/.local/share/vnpm/bin/luna-launch`, and a confirm-gated per-game toggle can write a Steam launch option (with a timestamped config backup). LunaTranslator is GPLv3, not bundled, and not a VNPM dependency. Update keeps `userconfig`. Tests mock the network.
 - The Decky Loader plugin moved to the standalone local project `decky-vnpm`. This repository keeps `vnpm --daemon` and documents the socket contract in `docs/IPC.md`.
 - pyright checks the window and the cards. mypy still checks `patch_execution`, `backup_manager`, `ipc_service`, and `patch_repository`.
 - The daemon accepts at most 64 waiting jobs. A further long call fails with `job queue is full` and is not stored. The job already running does not take one of those slots.

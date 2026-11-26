@@ -215,7 +215,7 @@ class GamePage(ctk.CTkFrame):
         self._action_buttons.append(button)
         return button
 
-    def _row_button(self, parent, text, command):
+    def _row_button(self, parent, text, command, enabled: bool = True):
         button = ctk.CTkButton(
             parent,
             text=text,
@@ -228,6 +228,7 @@ class GamePage(ctk.CTkFrame):
             border_color=COLOR_BORDER_2,
             text_color=COLOR_TEXT_PRIMARY,
             command=command,
+            state="normal" if enabled else "disabled",
         )
         button.pack(fill="x", pady=4)
         self._action_buttons.append(button)
@@ -242,6 +243,7 @@ class GamePage(ctk.CTkFrame):
             self._make_primary(box, primary).pack(fill="x", pady=(0, 8))
         if self.status_info.get("has_clean_backup"):
             self._row_button(box, "Restore backup", self._ask_restore)
+        self._build_luna_actions(box)
         self._row_button(box, "Fix video", self._fix_video)
         self._row_button(box, "Artwork", self._artwork)
         self._row_button(box, "Open on VNDB", self._open_vndb)
@@ -252,6 +254,112 @@ class GamePage(ctk.CTkFrame):
             self._row_button(box, "Remove from Steam", self._ask_remove)
         self._row_button(box, "Details", self._toggle_details)
         self._details_body = ctk.CTkFrame(box, fg_color="transparent")
+
+    def _luna_can_launch(self) -> bool:
+        try:
+            from ...luna import can_launch_with_luna
+
+            return can_launch_with_luna(self.app_id, self.game_data)
+        except Exception:
+            return False
+
+    def _luna_is_installed(self) -> bool:
+        try:
+            from ...luna import luna_is_installed
+
+            return luna_is_installed()
+        except Exception:
+            return False
+
+    def _luna_option_enabled(self) -> bool:
+        try:
+            from ...luna import luna_wrapper_path
+            from ...steam_launch_options import read_luna_launch_option
+            from ...steam_scanner import SteamScanner
+
+            if not str(self.app_id).isdigit() or not self._luna_is_installed():
+                return False
+            steam_root = None
+            getter = getattr(self.parent, "steam_scanner", None)
+            if getter is not None and hasattr(getter, "get_steam_root"):
+                steam_root = getter.get_steam_root()
+            if steam_root is None:
+                steam_root = SteamScanner.get_steam_root()
+            return read_luna_launch_option(
+                self.app_id,
+                wrapper_path=luna_wrapper_path(),
+                is_non_steam=bool(self.game_data.get("is_non_steam")),
+                steam_root=steam_root,
+            )
+        except Exception:
+            return False
+
+    def _build_luna_actions(self, parent):
+        can_launch = self._luna_can_launch()
+        self._btn_luna_launch = self._row_button(
+            parent,
+            "Launch with LunaTranslator",
+            self._launch_luna,
+            enabled=can_launch,
+        )
+        self._luna_toggle_guard = True
+        self.switch_luna_steam = ctk.CTkSwitch(
+            parent,
+            text="Use LunaTranslator in Steam",
+            font=ctk.CTkFont(size=15),
+            text_color=COLOR_TEXT_PRIMARY,
+            progress_color=COLOR_PRIMARY_BLUE,
+            command=self._on_luna_option_toggle,
+        )
+        if self._luna_option_enabled():
+            self.switch_luna_steam.select()
+        else:
+            self.switch_luna_steam.deselect()
+        switch_state = "normal" if self._luna_is_installed() and str(self.app_id).isdigit() else "disabled"
+        self.switch_luna_steam.configure(state=switch_state)
+        self.switch_luna_steam.pack(fill="x", pady=4)
+        self._luna_toggle_guard = False
+
+    def _launch_luna(self):
+        if not self._luna_can_launch():
+            return
+        runner = getattr(self.parent, "run_luna_launch", None)
+        if runner:
+            runner(self.app_id, self.game_data)
+
+    def _on_luna_option_toggle(self):
+        if getattr(self, "_luna_toggle_guard", False):
+            return
+        if self.switch_luna_steam.cget("state") == "disabled":
+            return
+        wanted = bool(self.switch_luna_steam.get())
+        self._luna_toggle_guard = True
+        try:
+            if wanted:
+                self.switch_luna_steam.deselect()
+            else:
+                self.switch_luna_steam.select()
+        finally:
+            self._luna_toggle_guard = False
+        if wanted:
+            self._open_confirm(
+                "Write launch option",
+                "This writes a Steam launch option so Steam starts LunaTranslator with this game. "
+                "VNPM will copy the Steam config to a timestamped backup first. It will not add a game to the library.",
+                lambda: self._apply_luna_option(True),
+            )
+            return
+        self._open_confirm(
+            "Remove launch option",
+            "This removes only the VNPM LunaTranslator wrapper from this game's Steam launch options. "
+            "Other launch-option text stays.",
+            lambda: self._apply_luna_option(False),
+        )
+
+    def _apply_luna_option(self, enabled: bool):
+        runner = getattr(self.parent, "run_luna_steam_option", None)
+        if runner:
+            runner(self.app_id, self.game_data, enabled)
 
     def _toggle_details(self):
         self._details_open = not self._details_open
